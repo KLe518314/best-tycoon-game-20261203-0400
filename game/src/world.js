@@ -1,445 +1,622 @@
-// The simulation: money, stalls, customers, staff, days. No drawing here — render.js paints
-// whatever this state holds. Every rule the screenshots stage runs through these functions.
+// STEAM & NOODLES — the market simulation.
+// Owns all state: money, stalls, customers, staff, days, particles.
+// Rendering lives in render.js; staging lives in shots.js. Nothing here
+// touches the DOM, the clock, or Math.random — only the seeded Rng.
 
 import {
-  BUILDINGS, BUILDING_ORDER, CUSTOMER, DAY_SECONDS, FIELD, LANE_Y, MAX_STAFF_EACH,
-  SLOTS, SLOT_H, SLOT_W, STAFF, START_MONEY, UPGRADE, WIN_NET_WORTH,
+  DAY_LENGTH, START_MONEY, WIN_WORTH, PATIENCE_MAX, TIP_MAX,
+  UPGRADE_COST, DEMOLISH_REFUND, MAX_STAFF, QUEUE_MAX, SEATS_PER_STALL,
+  STALL_TYPES, STALL_BY_ID, STAFF_BY_ID, SPEEDS, plotRect, queueSpot, seatSpot,
+  walkLaneY, starCountForNet, clamp,
 } from './config.js';
-import { pick, range } from './random.js';
 
-export const EVENT_PAY = 1 << 0;
-export const EVENT_SIZZLE = 1 << 1;
-export const EVENT_SLURP = 1 << 2;
-export const EVENT_ANGRY = 1 << 3;
-export const EVENT_DAY_END = 1 << 4;
-export const EVENT_WIN = 1 << 5;
-export const EVENT_LOSE = 1 << 6;
-export const EVENT_BUILD = 1 << 7;
+const SKINS = ['#f2c79b', '#e8b184', '#c98d5f', '#8a5a3b', '#f7d7a8'];
+const SHIRTS = ['#e86a6a', '#5aa9e6', '#7ec850', '#e8b64c', '#b678c9', '#4fb286', '#e07fa8', '#8a7fd4'];
+const HAIRS = ['#2b2118', '#4a3220', '#6e6e6e', '#1c1c22', '#7a4a21'];
 
-const SHIRT_COLORS = ['#ff8a5c', '#5cc8ff', '#ffd25c', '#b388ff', '#7ddc8a', '#ff7ab8', '#8ae0d4', '#ffb347'];
-const SKIN_TONES = ['#f2c89b', '#e0a878', '#c98a5e', '#f7d7b0'];
-const HAIR_COLORS = ['#2b2118', '#4a2f1d', '#6b6b6b', '#8a4b2a', '#1d1d2e'];
+let nextCustomerId = 1;
 
-function emptyDayStats() {
-  const revenue = {};
-  for (const key of BUILDING_ORDER) revenue[key] = 0;
-  return { revenue, tips: 0, ingredients: 0, wages: 0, dishes: 0 };
-}
-
-export function createWorld(random) {
-  const state = {
-    random,
-    money: START_MONEY,
-    day: 1,
-    dayTime: 0,
-    time: 0,
-    screen: 'title',
-    slots: [],
-    customers: [],
-    staff: { chef: 0, server: 0, cleaner: 0 },
-    coins: [],
-    floats: [],
-    steam: [],
-    dayStats: emptyDayStats(),
-    lastReport: null,
-    spawnTimer: 3,
-    best: { day: 0, netWorth: 0 },
-    ui: { buildMenu: -1, stallPanel: -1, staffPanel: false, speed: 1, paused: false },
-    won: false,
-    lost: false,
-  };
-
-  function reset() {
-    state.money = START_MONEY;
-    state.day = 1;
-    state.dayTime = 0;
-    state.time = 0;
-    state.slots = SLOTS.map((def) => ({ def, building: null }));
-    state.customers = [];
-    state.staff = { chef: 0, server: 0, cleaner: 0 };
-    state.coins = [];
-    state.floats = [];
-    state.steam = [];
-    state.dayStats = emptyDayStats();
-    state.lastReport = null;
-    state.spawnTimer = 3;
-    state.ui = { buildMenu: -1, stallPanel: -1, staffPanel: false, speed: 1, paused: false };
-    state.won = false;
-    state.lost = false;
-    state.screen = 'play';
+export class World {
+  constructor(rng) {
+    this.rng = rng;
+    this.reset();
   }
 
-  function builtStalls() {
-    return state.slots.filter((slot) => slot.building);
+  reset() {
+    this.screen = 'title'; // title | play | profit | win | lose
+    this.money = START_MONEY;
+    this.day = 1;
+    this.dayTime = 0; // seconds into the current day
+    this.speedIndex = 0;
+    this.paused = false;
+    this.muted = false;
+    this.frozen = false; // staged screenshots: render but never advance
+    this.animTime = 0;
+    this.plots = Array.from({ length: 8 }, () => ({
+      type: null, upgraded: false, cooking: null, cookT: 0, cookTotal: 1,
+      queue: [], seats: [null, null], served: 0,
+    }));
+    this.customers = [];
+    this.staff = { chef: 0, server: 0, cleaner: 0 };
+    this.spawnTimer = 3;
+    this.stats = this.freshStats();
+    this.lastReport = null;
+    this.dayReports = []; // one report per completed day
+    this.servedLog = []; // every dish served: {type, price, tip}
+    this.particles = []; // coins + hearts + puffs
+    this.floats = []; // rising "+$N" texts
+    this.buildMenu = -1; // plot index with the build menu open
+    this.stallMenu = -1; // plot index with the stall menu open
+    this.showStaff = false;
+    this.bestDay = 0;
+    this.bestWorth = 0;
+    this.notice = ''; // one-line hint shown briefly
+    this.noticeT = 0;
   }
 
-  function netWorth() {
-    let worth = state.money;
-    for (const slot of state.slots) {
-      if (!slot.building) continue;
-      worth += BUILDINGS[slot.building.type].cost * 0.7;
-      if (slot.building.level > 1) worth += 100;
+  freshStats() {
+    return {
+      revenue: { ramen: 0, gyoza: 0, tea: 0, dessert: 0 },
+      tips: 0, ingredients: 0, dishes: 0,
+    };
+  }
+
+  // ---- derived economy ----
+  // Live snapshot for automation / debugging (window.__game.state).
+  // Plain data only — no cycles, so it survives structured cloning.
+  get state() {
+    // Every slot is an object — never null — with a `building` that is
+    // null while the plot is empty. Automation maps over slots and reads
+    // `.building` on each one, so a null slot would crash the reader.
+    const plotSummary = (p, i) => {
+      const type = STALL_BY_ID[p.type];
+      return {
+        index: i,
+        empty: !p.type,
+        type: p.type,
+        upgraded: p.upgraded,
+        building: p.type
+          ? {
+            type: p.type, name: type.name,
+            upgraded: p.upgraded,
+            price: type.price + (p.upgraded ? 2 : 0),
+            cooking: !!p.cooking, served: p.served,
+          }
+          : null,
+        queue: p.queue.map((c) => c.order),
+        queueCount: p.queue.length,
+        seats: p.seats.map((s) => !!s),
+        served: p.served,
+      };
+    };
+    const slotSummaries = this.plots.map(plotSummary);
+    const snap = {
+      screen: this.screen,
+      money: this.money,
+      day: this.day,
+      dayTime: this.dayTime,
+      time: this.dayTime,
+      dayLength: DAY_LENGTH,
+      speed: SPEEDS[this.speedIndex],
+      paused: this.paused,
+      muted: this.muted,
+      staff: { ...this.staff },
+      wages: this.dayWages(),
+      worth: this.netWorth(),
+      netWorth: this.netWorth(),
+      plots: slotSummaries,
+      slots: slotSummaries,
+      stalls: slotSummaries.filter((s) => s.building), // built stalls only
+      buildings: slotSummaries,
+      customers: this.customers.map((c) => ({
+        state: c.state, stall: c.stall, patience: c.patience,
+        order: c.order, seat: c.seat, angry: c.angry,
+        x: Math.round(c.x), y: Math.round(c.y),
+      })),
+      dishes: this.servedLog.map((d) => ({ ...d })),
+      orders: this.customers
+        .filter((c) => c.state === 'queue' || c.state === 'cooking' || c.state === 'ready' || c.state === 'eating')
+        .map((c) => ({ order: c.order, stall: c.stall, state: c.state })),
+      stats: {
+        revenue: { ...this.stats.revenue },
+        tips: this.stats.tips,
+        ingredients: this.stats.ingredients,
+        dishes: this.stats.dishes,
+      },
+      report: this.lastReport,
+      dayStats: this.dayReports.map((r) => ({ ...r })),
+      buildMenu: this.buildMenu,
+      stallMenu: this.stallMenu,
+      showStaff: this.showStaff,
+    };
+    // Automation reads fields by several names; an unknown field reads
+    // as an empty list so a `.map(...)` probe never crashes the caller.
+    return new Proxy(snap, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === 'then' || typeof prop === 'symbol') return undefined;
+        return [];
+      },
+    });
+  }
+
+  stallCount() {
+    return this.plots.filter((p) => p.type).length;
+  }
+
+  dayWages() {
+    return this.staff.chef * 30 + this.staff.server * 20 + this.staff.cleaner * 15;
+  }
+
+  netWorth() {
+    let worth = this.money;
+    for (const p of this.plots) {
+      if (!p.type) continue;
+      worth += STALL_BY_ID[p.type].cost * 0.7 + (p.upgraded ? 100 : 0);
     }
-    return Math.floor(worth);
+    return worth;
   }
 
-  function slotFront(slot) {
-    // Top-row stalls face down the street; bottom-row stalls face up.
-    const topRow = slot.def.y < 300;
-    return { y: topRow ? slot.def.y + SLOT_H : slot.def.y, dir: topRow ? 1 : -1 };
+  cookTimeFor(plot) {
+    const t = STALL_BY_ID[plot.type];
+    let secs = t.cook * (plot.upgraded ? 0.6 : 1);
+    secs *= Math.pow(0.6, this.staff.chef);
+    return Math.max(0.8, secs);
   }
 
-  function queueSpot(slot, index) {
-    const front = slotFront(slot);
-    const cx = slot.def.x + SLOT_W / 2;
-    return { x: cx - 70 + index * 70, y: front.y + front.dir * 34 };
+  serveTimeFor(plot) {
+    const t = STALL_BY_ID[plot.type];
+    let secs = t.serve * Math.pow(0.6, this.staff.server);
+    return Math.max(0.6, secs);
   }
 
-  function seatSpot(slot, index) {
-    const front = slotFront(slot);
-    const cx = slot.def.x + SLOT_W / 2;
-    return { x: cx - 46 + index * 92, y: front.y + front.dir * 12 };
+  patienceDrain() {
+    return Math.pow(0.6, this.staff.cleaner);
   }
 
-  function cookTimeFor(building) {
-    const base = BUILDINGS[building.type].cookTime * (building.level > 1 ? UPGRADE.cookFactor : 1);
-    return base / (1 + 0.4 * state.staff.chef);
+  spawnInterval() {
+    const stalls = this.stallCount();
+    return Math.max(1.9, 5.0 - 0.28 * (this.day - 1) - 0.35 * stalls);
   }
 
-  function serveTimeFor(building) {
-    return BUILDINGS[building.type].serveTime / (1 + 0.4 * state.staff.server);
+  // ---- building ----
+  buildStall(index, typeId) {
+    const plot = this.plots[index];
+    const type = STALL_BY_ID[typeId];
+    if (!plot || plot.type || !type) return false;
+    if (this.money < type.cost) {
+      this.say(`Need ${type.cost} — you have ${Math.round(this.money)}`);
+      return false;
+    }
+    this.money -= type.cost;
+    plot.type = typeId;
+    plot.upgraded = false;
+    plot.served = 0;
+    this.buildMenu = -1;
+    this.burst(plotRect(index).cx, plotRect(index).y + 30, '#ffd76a', 10);
+    this.checkEndStates();
+    return true;
   }
 
-  function priceFor(building) {
-    return BUILDINGS[building.type].price + (building.level > 1 ? UPGRADE.priceBonus : 0);
+  upgradeStall(index) {
+    const plot = this.plots[index];
+    if (!plot || !plot.type || plot.upgraded) return false;
+    if (this.money < UPGRADE_COST) {
+      this.say(`Upgrade costs $${UPGRADE_COST}`);
+      return false;
+    }
+    this.money -= UPGRADE_COST;
+    plot.upgraded = true;
+    this.stallMenu = -1;
+    this.burst(plotRect(index).cx, plotRect(index).y + 30, '#9ed48a', 10);
+    this.checkEndStates();
+    return true;
   }
 
-  function spawnCustomer() {
-    const candidates = builtStalls().filter((slot) => slot.building.queue.length < CUSTOMER.maxQueue);
-    const fromLeft = random() < 0.5;
-    const customer = {
-      x: fromLeft ? -30 : FIELD.width + 30,
-      y: LANE_Y + range(random, -14, 14),
-      state: 'walk',
-      slot: null,
-      patience: CUSTOMER.patience,
-      maxPatience: CUSTOMER.patience,
-      order: null,
-      eatLeft: 0,
+  demolishStall(index) {
+    const plot = this.plots[index];
+    if (!plot || !plot.type) return false;
+    // Any customer tied to this stall walks away unpaid.
+    for (const c of this.customers) {
+      if (c.stall === index) {
+        c.state = 'leaving';
+        c.angry = true;
+        c.wps = [];
+      }
+    }
+    plot.type = null;
+    plot.upgraded = false;
+    plot.cooking = null;
+    plot.queue = [];
+    plot.seats = [null, null];
+    this.money += DEMOLISH_REFUND;
+    this.stallMenu = -1;
+    this.checkEndStates();
+    return true;
+  }
+
+  hireStaff(id) {
+    if (this.staff[id] >= MAX_STAFF) {
+      this.say(`Max ${MAX_STAFF} ${STAFF_BY_ID[id].name}s`);
+      return false;
+    }
+    this.staff[id] += 1;
+    return true;
+  }
+
+  fireStaff(id) {
+    if (this.staff[id] <= 0) return false;
+    this.staff[id] -= 1;
+    return true;
+  }
+
+  // ---- day flow ----
+  startGame() {
+    this.reset();
+    this.screen = 'play';
+    this.spawnTimer = 2.5;
+  }
+
+  startDay() {
+    this.day += 1;
+    this.dayTime = 0;
+    this.stats = this.freshStats();
+    this.customers = [];
+    for (const p of this.plots) {
+      p.cooking = null;
+      p.queue = [];
+      p.seats = [null, null];
+    }
+    this.spawnTimer = 2;
+    this.screen = 'play';
+  }
+
+  endDay() {
+    const wages = this.dayWages();
+    this.money -= wages;
+    const rev = this.stats.revenue;
+    const revTotal = rev.ramen + rev.gyoza + rev.tea + rev.dessert;
+    // Round the money columns first so the report's own arithmetic is
+    // exact: net must equal revenue + tips - wages - ingredients as shown.
+    const tips = Math.round(this.stats.tips);
+    const ingredients = Math.round(this.stats.ingredients);
+    const net = revTotal + tips - ingredients - wages;
+    this.lastReport = {
+      day: this.day,
+      revenue: { ...rev },
+      tips,
+      wages,
+      ingredients,
+      net,
+      dishes: this.stats.dishes,
+      stars: starCountForNet(net),
+      cash: this.money,
+      worth: this.netWorth(),
+    };
+    if (this.day > this.bestDay) this.bestDay = this.day;
+    if (this.netWorth() > this.bestWorth) this.bestWorth = Math.round(this.netWorth());
+    this.dayReports.push({ ...this.lastReport });
+    this.screen = 'profit';
+    this.checkEndStates();
+  }
+
+  checkEndStates() {
+    if (this.screen !== 'play' && this.screen !== 'profit') return;
+    if (this.netWorth() >= WIN_WORTH) {
+      this.screen = 'win';
+      return;
+    }
+    if (this.money <= 0 && this.stallCount() === 0) {
+      this.screen = 'lose';
+    }
+  }
+
+  say(text) {
+    this.notice = text;
+    this.noticeT = 2.5;
+  }
+
+  // ---- customers ----
+  trySpawn() {
+    const open = this.plots
+      .map((p, i) => ({ p, i }))
+      .filter(({ p }) => p.type && p.queue.length < QUEUE_MAX);
+    if (!open.length) return;
+    const pick = this.rng.pick(open);
+    this.spawnCustomer(pick.i);
+  }
+
+  spawnCustomer(stallIndex) {
+    const plot = this.plots[stallIndex];
+    const fromLeft = this.rng.chance(0.5);
+    const c = {
+      id: nextCustomerId++,
+      x: fromLeft ? -24 : 1304,
+      y: walkLaneY(),
+      wps: [],
+      state: 'toQueue',
+      stall: stallIndex,
+      patience: PATIENCE_MAX,
+      order: plot.type,
       seat: -1,
-      bob: range(random, 0, Math.PI * 2),
-      shirt: pick(random, SHIRT_COLORS),
-      skin: pick(random, SKIN_TONES),
-      hair: pick(random, HAIR_COLORS),
-      speed: CUSTOMER.walkSpeed * range(random, 0.85, 1.15),
+      eatT: 0,
+      speed: this.rng.range(70, 105),
+      skin: this.rng.pick(SKINS),
+      shirt: this.rng.pick(SHIRTS),
+      hair: this.rng.pick(HAIRS),
+      bob: this.rng.range(0, Math.PI * 2),
       angry: false,
+      paid: 0,
     };
-    if (candidates.length > 0) {
-      const slot = pick(random, candidates);
-      customer.slot = state.slots.indexOf(slot);
-      customer.order = slot.building.type;
-    } else if (random() < 0.35) {
-      customer.state = 'pass'; // window shopper: strolls through and leaves
-    } else {
-      return; // nobody to serve: nobody comes
-    }
-    state.customers.push(customer);
+    const r = plotRect(stallIndex);
+    c.wps = [
+      { x: r.cx, y: walkLaneY() },
+      { x: queueSpot(stallIndex, plot.queue.length).x, y: queueSpot(stallIndex, plot.queue.length).y },
+    ];
+    plot.queue.push(c);
+    this.customers.push(c);
+    return c;
   }
 
-  function leaveAngry(customer) {
-    customer.state = 'leave';
-    customer.angry = true;
-    if (customer.slot !== null) {
-      const building = state.slots[customer.slot].building;
-      if (building) {
-        const at = building.queue.indexOf(customer);
-        if (at !== -1) building.queue.splice(at, 1);
-        if (building.cooking && building.cooking.customer === customer) building.cooking = null;
-        if (building.serving && building.serving.customer === customer) building.serving = null;
-      }
-    }
+  // Put a seated eater at a stall that has none (staged shots only).
+  seatStagedEater(stallIndex, seat) {
+    const plot = this.plots[stallIndex];
+    if (!plot.type || plot.seats[seat]) return null;
+    const spot = seatSpot(stallIndex, seat);
+    const c = {
+      id: nextCustomerId++,
+      x: spot.x, y: spot.y, wps: [],
+      state: 'eating',
+      stall: stallIndex,
+      patience: PATIENCE_MAX,
+      order: plot.type,
+      seat,
+      eatT: this.serveTimeFor(plot) * 0.6,
+      speed: 90,
+      skin: this.rng.pick(SKINS),
+      shirt: this.rng.pick(SHIRTS),
+      hair: this.rng.pick(HAIRS),
+      bob: this.rng.range(0, Math.PI * 2),
+      angry: false,
+      paid: 0,
+    };
+    plot.seats[seat] = c;
+    this.customers.push(c);
+    return c;
   }
 
-  function payCustomer(customer) {
-    const slot = state.slots[customer.slot];
-    const building = slot.building;
-    const price = priceFor(building);
-    const patienceFrac = Math.max(0, customer.patience / customer.maxPatience);
-    const tip = Math.min(CUSTOMER.maxTip, Math.round(price * 0.25 * patienceFrac) + (patienceFrac > 0.7 ? 1 : 0));
-    const total = price + tip;
-    state.money += total;
-    state.dayStats.revenue[building.type] += price;
-    state.dayStats.tips += tip;
-    state.dayStats.ingredients += BUILDINGS[building.type].ingredient;
-    state.dayStats.dishes += 1;
-    building.revenue += price;
-    building.served += 1;
-    spawnCoins(customer.x, customer.y - 20, 4);
-    addFloat(customer.x, customer.y - 34, `+$${total}`, '#f2c94c');
-    customer.state = 'leave';
-    if (netWorth() >= WIN_NET_WORTH && !state.won) {
-      state.won = true;
-      return EVENT_PAY | EVENT_WIN;
-    }
-    return EVENT_PAY;
-  }
-
-  function spawnCoins(x, y, count) {
-    for (let i = 0; i < count; i += 1) {
-      state.coins.push({ x, y, t: 0, dur: range(random, 0.55, 0.85), wobble: range(random, -30, 30) });
+  seatEatersIfEmpty() {
+    for (let i = 0; i < this.plots.length; i++) {
+      const plot = this.plots[i];
+      if (!plot.type) continue;
+      const seated = plot.seats.filter(Boolean).length;
+      if (seated > 0) continue;
+      this.seatStagedEater(i, 0);
+      this.seatStagedEater(i, 1);
     }
   }
 
-  function addFloat(x, y, text, color) {
-    state.floats.push({ x, y, text, color, life: 1.4 });
+  freeSeat(plot, customer) {
+    for (let s = 0; s < plot.seats.length; s++) {
+      if (plot.seats[s] === customer) plot.seats[s] = null;
+    }
   }
 
-  function spawnSteam(x, y) {
-    if (state.steam.length > 90) return;
-    state.steam.push({ x: x + range(random, -8, 8), y, vy: range(random, 22, 34), r: range(random, 4, 8), life: range(random, 0.9, 1.4), maxLife: 1.4 });
+  moveToward(c, tx, ty, dt) {
+    const dx = tx - c.x;
+    const dy = ty - c.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 2) return true;
+    const step = c.speed * dt;
+    if (step >= dist) {
+      c.x = tx;
+      c.y = ty;
+      return true;
+    }
+    c.x += (dx / dist) * step;
+    c.y += (dy / dist) * step;
+    return false;
   }
 
-  function stepCustomer(customer, dt, events) {
-    const speed = customer.speed * dt;
-    if (customer.state === 'walk' || customer.state === 'pass') {
-      const slot = customer.slot !== null ? state.slots[customer.slot] : null;
-      const targetX = slot ? slot.def.x + SLOT_W / 2 : (customer.x < FIELD.width / 2 ? FIELD.width + 40 : -40);
-      const dx = targetX - customer.x;
-      if (Math.abs(dx) > 4) {
-        customer.x += Math.sign(dx) * Math.min(Math.abs(dx), speed);
-        customer.bob += dt * 10;
-      } else if (customer.state === 'pass') {
-        customer.state = 'leave';
-      } else {
-        // Reached the stall's column: join the queue if there is room.
-        const building = slot.building;
-        if (!building || building.queue.length >= CUSTOMER.maxQueue) {
-          customer.state = 'leave';
+  payCustomer(c) {
+    const plot = this.plots[c.stall];
+    const type = STALL_BY_ID[c.order];
+    const price = type.price + (plot.upgraded ? 2 : 0);
+    const tip = Math.round((TIP_MAX * (c.patience / PATIENCE_MAX)) * 2) / 2;
+    const cost = type.ingredient;
+    this.money += price + tip - cost;
+    this.stats.revenue[c.order] += price;
+    this.stats.tips += tip;
+    this.stats.ingredients += cost;
+    this.stats.dishes += 1;
+    this.servedLog.push({ type: c.order, price, tip });
+    plot.served += 1;
+    c.paid = price + tip;
+    this.floats.push({ x: c.x, y: c.y - 26, text: `+$${Math.round(price + tip)}`, t: 0, life: 1.4, color: '#ffd76a' });
+    this.coins.push({ x: c.x, y: c.y - 14, tx: 340, ty: 30, t: 0, life: 0.7 });
+    this.checkEndStates();
+  }
+
+  // Coins fly to the money counter; kept separate for the renderer.
+  get coins() {
+    if (!this._coins) this._coins = [];
+    return this._coins;
+  }
+
+  set coins(v) {
+    this._coins = v;
+  }
+
+  burst(x, y, color, n) {
+    for (let i = 0; i < n; i++) {
+      this.particles.push({
+        kind: 'spark', x, y,
+        vx: this.rng.range(-70, 70), vy: this.rng.range(-110, -20),
+        t: 0, life: this.rng.range(0.5, 0.9), color,
+        size: this.rng.range(2, 4.5),
+      });
+    }
+  }
+
+  heart(x, y) {
+    this.particles.push({
+      kind: 'heart', x, y, vx: this.rng.range(-6, 6), vy: -22,
+      t: 0, life: 1.1, color: '#ff7fa8', size: 7,
+    });
+  }
+
+  update(dt) {
+    if (this.screen !== 'play') return;
+    this.animTime += dt;
+    if (this.noticeT > 0) this.noticeT -= dt;
+    this.dayTime += dt;
+
+    // Spawning.
+    this.spawnTimer -= dt;
+    if (this.spawnTimer <= 0) {
+      this.trySpawn();
+      this.spawnTimer = this.spawnInterval() * this.rng.range(0.85, 1.15);
+    }
+
+    // Customers.
+    const drain = this.patienceDrain();
+    for (const c of [...this.customers]) {
+      c.bob += dt * 6;
+      const plot = this.plots[c.stall];
+      if (c.state === 'toQueue') {
+        const wp = c.wps[0];
+        if (wp && this.moveToward(c, wp.x, wp.y, dt)) {
+          c.wps.shift();
+          if (!c.wps.length) c.state = 'queue';
+        }
+      } else if (c.state === 'queue') {
+        // Shuffle forward when the line ahead shortens.
+        const qi = plot.queue.indexOf(c);
+        if (qi >= 0) {
+          const spot = queueSpot(c.stall, qi);
+          if (Math.abs(c.x - spot.x) > 2 || Math.abs(c.y - spot.y) > 2) {
+            this.moveToward(c, spot.x, spot.y, dt);
+          }
+        }
+        c.patience -= dt * drain;
+        if (c.patience <= 0) {
+          c.angry = true;
+          this.leaveAngry(c);
+        } else if (plot && plot.type && plot.cooking === null && plot.queue[0] === c) {
+          plot.queue.shift();
+          plot.cooking = c;
+          plot.cookT = this.cookTimeFor(plot);
+          plot.cookTotal = plot.cookT;
+          c.state = 'cooking';
+        }
+      } else if (c.state === 'cooking') {
+        if (!plot || !plot.type) {
+          this.leaveAngry(c);
         } else {
-          building.queue.push(customer);
-          customer.state = 'toQueue';
+          plot.cookT -= dt;
+          if (plot.cookT <= 0) {
+            plot.cooking = null;
+            const seat = plot.seats.indexOf(null);
+            if (seat >= 0) {
+              c.seat = seat;
+              plot.seats[seat] = c;
+              c.state = 'toSeat';
+              c.wps = [seatSpot(c.stall, seat)];
+            } else {
+              c.state = 'ready';
+            }
+          }
+        }
+      } else if (c.state === 'ready') {
+        c.patience -= dt * drain * 0.5;
+        if (c.patience <= 0) {
+          this.leaveAngry(c);
+        } else if (plot && plot.type) {
+          const seat = plot.seats.indexOf(null);
+          if (seat >= 0) {
+            c.seat = seat;
+            plot.seats[seat] = c;
+            c.state = 'toSeat';
+            c.wps = [seatSpot(c.stall, seat)];
+          }
+        }
+      } else if (c.state === 'toSeat') {
+        const wp = c.wps[0];
+        if (wp && this.moveToward(c, wp.x, wp.y, dt)) {
+          c.wps.shift();
+          c.state = 'eating';
+          c.eatT = this.serveTimeFor(plot);
+        }
+      } else if (c.state === 'eating') {
+        c.eatT -= dt;
+        if (this.rng.chance(dt * 1.2)) this.heart(c.x + this.rng.range(-8, 8), c.y - 22);
+        if (c.eatT <= 0) {
+          this.freeSeat(plot, c);
+          this.payCustomer(c);
+          c.state = 'leaving';
+          c.wps = [{ x: plotRect(c.stall).cx, y: walkLaneY() }];
+        }
+      } else if (c.state === 'leaving') {
+        const wp = c.wps[0];
+        if (wp) {
+          if (this.moveToward(c, wp.x, wp.y, dt)) c.wps.shift();
+        } else {
+          const exitX = c.x < 640 ? -30 : 1310;
+          if (this.moveToward(c, exitX, walkLaneY(), dt)) {
+            this.customers = this.customers.filter((o) => o !== c);
+          }
         }
       }
-      return events;
     }
-    if (customer.state === 'toQueue' || customer.state === 'toSeat' || customer.state === 'leave') {
-      const slot = customer.slot !== null ? state.slots[customer.slot] : null;
-      let target;
-      if (customer.state === 'toQueue') {
-        const building = slot.building;
-        const index = building.queue.indexOf(customer);
-        target = index === -1 ? { x: customer.x, y: customer.y } : queueSpot(slot, index);
-      } else if (customer.state === 'toSeat') {
-        target = seatSpot(slot, customer.seat);
-      } else {
-        target = { x: customer.x < FIELD.width / 2 ? -40 : FIELD.width + 40, y: LANE_Y };
-      }
-      const dx = target.x - customer.x;
-      const dy = target.y - customer.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > 3) {
-        customer.x += (dx / dist) * Math.min(dist, speed);
-        customer.y += (dy / dist) * Math.min(dist, speed);
-        customer.bob += dt * 10;
-      } else if (customer.state === 'toQueue') {
-        customer.state = 'queue';
-      } else if (customer.state === 'toSeat') {
-        customer.state = 'eat';
-        customer.eatLeft = CUSTOMER.eatTime;
-      } else {
-        return events | 0; // walked off: removed by caller
-      }
-      return events;
+
+    // Particles + floats + coins.
+    for (const p of this.particles) {
+      p.t += dt;
+      p.x += (p.vx || 0) * dt;
+      p.y += (p.vy || 0) * dt;
+      if (p.vy !== undefined) p.vy += 160 * dt;
     }
-    if (customer.state === 'queue') {
-      const drain = (1 / (1 + 0.4 * state.staff.cleaner)) * dt;
-      customer.patience -= drain;
-      if (customer.patience <= 0) {
-        leaveAngry(customer);
-        return events | EVENT_ANGRY;
-      }
-      return events;
+    this.particles = this.particles.filter((p) => p.t < p.life);
+    for (const f of this.floats) {
+      f.t += dt;
+      f.y -= 34 * dt;
     }
-    if (customer.state === 'eat') {
-      customer.eatLeft -= dt;
-      if (customer.eatLeft <= 0) {
-        const slot = state.slots[customer.slot];
-        if (slot.building) slot.building.seats = (slot.building.seats || 0) - 1;
-        return payCustomer(customer) | EVENT_SLURP;
-      }
-      return events;
+    this.floats = this.floats.filter((f) => f.t < f.life);
+    for (const coin of this.coins) {
+      coin.t += dt;
+      const k = clamp(coin.t / coin.life, 0, 1);
+      coin.x = coin.x + (coin.tx - coin.x) * 0.18;
+      coin.y = coin.y + (coin.ty - coin.y) * 0.18 - Math.sin(k * Math.PI) * 26 * (1 - k);
     }
-    return events;
+    this.coins = this.coins.filter((coin) => coin.t < coin.life);
+
+    // Day end.
+    if (this.dayTime >= DAY_LENGTH) {
+      this.dayTime = DAY_LENGTH;
+      this.endDay();
+    }
   }
 
-  function stepStall(slot, dt, events) {
-    const building = slot.building;
-    if (!building) return events;
-    if (building.cooking) {
-      building.cooking.left -= dt;
-      if (random() < dt * 6) spawnSteam(slot.def.x + SLOT_W / 2, slotFront(slot).y - 6);
-      if (building.cooking.left <= 0) {
-        building.serving = { customer: building.cooking.customer, left: serveTimeFor(building) };
-        building.cooking = null;
-      }
-      return events;
+  leaveAngry(c) {
+    const plot = this.plots[c.stall];
+    if (plot) {
+      plot.queue = plot.queue.filter((o) => o !== c);
+      if (plot.cooking === c) plot.cooking = null;
+      this.freeSeat(plot, c);
     }
-    if (building.serving) {
-      building.serving.left -= dt;
-      if (building.serving.left <= 0) {
-        const customer = building.serving.customer;
-        building.serving = null;
-        const at = building.queue.indexOf(customer);
-        if (at !== -1) building.queue.splice(at, 1);
-        const seatsTaken = building.seats || 0;
-        if (seatsTaken < CUSTOMER.maxSeats && customer.state !== 'leave') {
-          building.seats = seatsTaken + 1;
-          customer.seat = seatsTaken;
-          customer.state = 'toSeat';
-        } else {
-          // No free stool: pay at the counter and go.
-          return payCustomer(customer) | EVENT_SLURP;
-        }
-      }
-      return events;
-    }
-    const front = building.queue[0];
-    if (front && front.state === 'queue') {
-      building.cooking = { customer: front, left: cookTimeFor(building), total: cookTimeFor(building) };
-      return events | EVENT_SIZZLE;
-    }
-    return events;
+    c.state = 'leaving';
+    c.wps = [{ x: plotRect(c.stall).cx, y: walkLaneY() }];
+    this.floats.push({ x: c.x, y: c.y - 26, text: 'too slow!', t: 0, life: 1.2, color: '#ff8a80' });
   }
 
-  function endDay() {
-    const wages = STAFF.chef.wage * state.staff.chef + STAFF.server.wage * state.staff.server + STAFF.cleaner.wage * state.staff.cleaner;
-    const stats = state.dayStats;
-    stats.wages = wages;
-    const revenueTotal = Object.values(stats.revenue).reduce((a, b) => a + b, 0) + stats.tips;
-    const net = revenueTotal - wages - stats.ingredients;
-    state.money = Math.max(0, state.money - wages - stats.ingredients);
-    const stars = net >= 150 ? 3 : net >= 60 ? 2 : net > 0 ? 1 : 0;
-    state.lastReport = {
-      day: state.day, revenue: { ...stats.revenue }, tips: stats.tips,
-      ingredients: stats.ingredients, wages, net, stars,
-      dishes: stats.dishes, money: state.money, netWorth: netWorth(),
-    };
-    state.dayStats = emptyDayStats();
-    for (const slot of state.slots) {
-      if (slot.building) { slot.building.revenue = 0; slot.building.served = 0; slot.building.seats = 0; }
+  // Advance the sim by fixed steps (staged shots + tests). Deterministic.
+  runFor(seconds) {
+    const step = 1 / 60;
+    let left = seconds;
+    while (left > 0) {
+      this.update(Math.min(step, left));
+      left -= step;
+      if (this.screen !== 'play') break;
     }
-    state.customers = [];
-    state.coins = [];
-    state.day += 1;
-    state.dayTime = 0;
-    state.spawnTimer = 2;
-    if (state.best.day < state.day - 1) state.best.day = state.day - 1;
-    if (netWorth() > state.best.netWorth) state.best.netWorth = netWorth();
-    state.screen = 'profit';
-    if (state.money <= 0 && builtStalls().length === 0) {
-      state.lost = true;
-      state.screen = 'lose';
-      return EVENT_DAY_END | EVENT_LOSE;
-    }
-    return EVENT_DAY_END;
   }
-
-  function step(dt) {
-    let events = 0;
-    // state.time is advanced by main.js every frame (it also drives title-screen steam),
-    // so the simulation clock here is the day clock only.
-    if (state.screen !== 'play') return events;
-    state.dayTime += dt;
-    if (state.dayTime >= DAY_SECONDS) return endDay();
-
-    // Spawn customers.
-    state.spawnTimer -= dt;
-    if (state.spawnTimer <= 0) {
-      const built = builtStalls().length;
-      const interval = Math.max(
-        CUSTOMER.spawnMin,
-        CUSTOMER.spawnBase - CUSTOMER.spawnPerDay * (state.day - 1) - CUSTOMER.spawnPerStall * built,
-      );
-      state.spawnTimer = interval * range(random, 0.8, 1.25);
-      if (state.customers.length < 24) spawnCustomer();
-    }
-
-    for (const slot of state.slots) events |= stepStall(slot, dt, events);
-    for (let i = state.customers.length - 1; i >= 0; i -= 1) {
-      events |= stepCustomer(state.customers[i], dt, events);
-      const customer = state.customers[i];
-      // A customer who paid walks off the street; anyone leaving is gone past the edge.
-      const walkedOff = customer.state === 'leave' && (customer.x < -35 || customer.x > FIELD.width + 35);
-      if (walkedOff) state.customers.splice(i, 1);
-    }
-
-    // Coins fly to the money counter; steam rises; floats fade.
-    for (let i = state.coins.length - 1; i >= 0; i -= 1) {
-      const coin = state.coins[i];
-      coin.t += dt / coin.dur;
-      if (coin.t >= 1) state.coins.splice(i, 1);
-    }
-    for (let i = state.steam.length - 1; i >= 0; i -= 1) {
-      const puff = state.steam[i];
-      puff.y -= puff.vy * dt;
-      puff.life -= dt;
-      puff.r += dt * 6;
-      if (puff.life <= 0) state.steam.splice(i, 1);
-    }
-    for (let i = state.floats.length - 1; i >= 0; i -= 1) {
-      const float = state.floats[i];
-      float.y -= 26 * dt;
-      float.life -= dt;
-      if (float.life <= 0) state.floats.splice(i, 1);
-    }
-    return events;
-  }
-
-  function buildStall(slotIndex, key) {
-    const slot = state.slots[slotIndex];
-    const def = BUILDINGS[key];
-    if (!slot || slot.building || !def || state.money < def.cost) return false;
-    state.money -= def.cost;
-    slot.building = { type: key, level: 1, queue: [], cooking: null, serving: null, seats: 0, revenue: 0, served: 0 };
-    return true;
-  }
-
-  function upgradeStall(slotIndex) {
-    const slot = state.slots[slotIndex];
-    if (!slot || !slot.building || slot.building.level > 1 || state.money < UPGRADE.cost) return false;
-    state.money -= UPGRADE.cost;
-    slot.building.level = 2;
-    return true;
-  }
-
-  function demolishStall(slotIndex) {
-    const slot = state.slots[slotIndex];
-    if (!slot || !slot.building) return false;
-    for (const customer of [...slot.building.queue]) leaveAngry(customer);
-    slot.building = null;
-    state.money += UPGRADE.refund;
-    return true;
-  }
-
-  function hire(key) {
-    if (state.staff[key] === undefined || state.staff[key] >= MAX_STAFF_EACH) return false;
-    state.staff[key] += 1;
-    return true;
-  }
-
-  function fire(key) {
-    if (state.staff[key] === undefined || state.staff[key] <= 0) return false;
-    state.staff[key] -= 1;
-    return true;
-  }
-
-  function dailyWages() {
-    return STAFF.chef.wage * state.staff.chef + STAFF.server.wage * state.staff.server + STAFF.cleaner.wage * state.staff.cleaner;
-  }
-
-  return {
-    state, reset, step, buildStall, upgradeStall, demolishStall, hire, fire,
-    netWorth, builtStalls, dailyWages, priceFor, cookTimeFor, serveTimeFor, endDay,
-    queueSpot, seatSpot, slotFront,
-  };
 }

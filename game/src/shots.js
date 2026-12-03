@@ -1,140 +1,100 @@
-// The screenshot scenes behind ?shot=title|play|customers|profit. Each one plays the real
-// rules forward from a fresh world with a fixed seed — buildings are placed through the
-// real build function, staff through the real hire function — then freezes on the composed
-// scene, so the frame is what a real game looks like and the same seed always gives it.
+// Deterministic staging for the four screenshots (?shot=title|play|
+// customers|profit&seed=N). Each shot is a real game state — the profit
+// shot is a full 90-second day played by the real rules — frozen right
+// after staging so the capture is identical on every run.
 
-import { BUILDING_ORDER, STEP } from './config.js';
-import { SCREEN_PLAY, SCREEN_PROFIT, SCREEN_TITLE } from './render.js';
+import { Rng } from './random.js';
+import { queueSpot } from './config.js';
 
-/** Step the world forward `seconds` of game time, in fixed steps. */
-function runSeconds(world, seconds) {
-  const steps = Math.round(seconds / STEP);
-  for (let i = 0; i < steps; i += 1) world.step(STEP);
+function placeStall(world, index, typeId, upgraded = false) {
+  const plot = world.plots[index];
+  plot.type = typeId;
+  plot.upgraded = upgraded;
+  plot.cooking = null;
+  plot.cookT = 0;
+  plot.queue = [];
+  plot.seats = [null, null];
+  plot.served = 0;
+  return plot;
 }
 
-/** Fill a slot through the real build rule, with staged funds behind it. */
-function build(world, slotIndex, key) {
-  world.state.money = Math.max(world.state.money, 2000);
-  world.buildStall(slotIndex, key);
+function stageTitle(world) {
+  world.screen = 'title';
+  world.money = 400;
+  world.day = 1;
+  world.dayTime = 0;
+  world.bestDay = 6;
+  world.bestWorth = 1240;
+  placeStall(world, 0, 'ramen');
+  placeStall(world, 1, 'gyoza');
+  placeStall(world, 2, 'tea');
+  placeStall(world, 3, 'dessert');
 }
 
-/** Put a customer straight into a seat, eating happily, with a full patience bar. */
-function seatEatingCustomer(world, slotIndex, seatIndex) {
-  const slot = world.state.slots[slotIndex];
-  if (!slot.building) return;
-  const customer = {
-    x: world.seatSpot(slot, seatIndex).x,
-    y: world.seatSpot(slot, seatIndex).y,
-    state: 'eat',
-    slot: slotIndex,
-    patience: 26,
-    maxPatience: 26,
-    order: slot.building.type,
-    eatLeft: 3.5,
-    seat: seatIndex,
-    bob: 0,
-    shirt: ['#ff8a5c', '#5cc8ff', '#ffd25c', '#7ddc8a'][seatIndex % 4],
-    skin: '#f2c89b',
-    hair: '#2b2118',
-    speed: 95,
-    angry: false,
-  };
-  slot.building.seats = (slot.building.seats || 0) + 1;
-  world.state.customers.push(customer);
+function stagePlay(world) {
+  world.screen = 'play';
+  placeStall(world, 0, 'ramen');
+  placeStall(world, 3, 'dessert');
+  world.money = 1197;
+  world.day = 1;
+  world.dayTime = 45;
+  world.staff.chef = 1;
+  // A couple of early customers, already standing in line: the shot is
+  // frozen, so they must start at their queue spots, not at the edge.
+  const c1 = world.spawnCustomer(0);
+  const s1 = queueSpot(0, 0);
+  c1.x = s1.x; c1.y = s1.y; c1.wps = []; c1.state = 'queue';
+  const c2 = world.spawnCustomer(0);
+  const s2 = queueSpot(0, 1);
+  c2.x = s2.x; c2.y = s2.y; c2.wps = []; c2.state = 'queue';
+  const stroller = world.spawnCustomer(3);
+  const s3 = queueSpot(3, 0);
+  stroller.x = s3.x; stroller.y = s3.y; stroller.wps = []; stroller.state = 'queue';
+  world.buildMenu = 4; // "Plot 5 of 8" — the build menu is the shot
 }
 
-/** Seat two eating customers at a stall that has no seated customers yet, so staged
- *  eaters never stack on top of a real seated customer at the same seat spot. */
-function seatEatersIfEmpty(world, slotIndex) {
-  const slot = world.state.slots[slotIndex];
-  if (!slot.building || (slot.building.seats || 0) > 0) return;
-  seatEatingCustomer(world, slotIndex, 0);
-  seatEatingCustomer(world, slotIndex, 1);
+function stageCustomers(world) {
+  world.screen = 'play';
+  placeStall(world, 0, 'ramen');
+  placeStall(world, 1, 'gyoza');
+  placeStall(world, 2, 'tea');
+  placeStall(world, 3, 'dessert');
+  placeStall(world, 4, 'gyoza');
+  placeStall(world, 5, 'dessert');
+  world.staff.chef = 1;
+  world.staff.server = 1;
+  world.staff.cleaner = 1;
+  world.day = 1;
+  world.dayTime = 0;
+  world.runFor(55); // a real busy stretch of the market day
+  world.seatEatersIfEmpty(); // every stall shows two happy eaters
+  world.dayTime = 54; // 36s left on the clock
 }
 
-/**
- * Set `world` to the named scene (title, play, customers or profit; any other name is
- * title) and return the screen to draw over it and the best record to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  const state = world.state;
+function stageProfit(world) {
+  world.screen = 'play';
+  placeStall(world, 0, 'ramen');
+  placeStall(world, 1, 'gyoza');
+  placeStall(world, 2, 'tea');
+  world.staff.chef = 1;
+  world.day = 1;
+  world.dayTime = 0;
+  world.runFor(95); // plays the whole day; endDay() opens the report
+}
 
-  if (name === 'title') {
-    state.screen = SCREEN_TITLE;
-    // A little ambient steam over the title stalls, then freeze.
-    state.time = 2.5;
-    return { screen: SCREEN_TITLE, best: { day: 6, netWorth: 1240 } };
-  }
+const STAGERS = {
+  title: stageTitle,
+  play: stagePlay,
+  customers: stageCustomers,
+  profit: stageProfit,
+};
 
-  if (name === 'play') {
-    build(world, 0, 'ramen');
-    build(world, 1, 'gyoza');
-    build(world, 2, 'tea');
-    build(world, 3, 'dessert');
-    world.hire('chef');
-    state.money = 1140;
-    state.time = 8;
-    runSeconds(world, 46);
-    // Freeze with the build menu open on an empty plot, so all four building types and
-    // their costs are on screen, and a fresh coin burst mid-flight.
-    state.ui.buildMenu = 4;
-    const stall = state.slots[0];
-    if (stall.building) {
-      state.coins.push(
-        { x: stall.def.x + 100, y: 300, t: 0.3, dur: 0.8, wobble: 20 },
-        { x: stall.def.x + 120, y: 320, t: 0.45, dur: 0.8, wobble: -18 },
-        { x: stall.def.x + 90, y: 310, t: 0.2, dur: 0.8, wobble: 10 },
-      );
-    }
-    return { screen: SCREEN_PLAY, best: { day: 3, netWorth: 1140 } };
-  }
-
-  if (name === 'customers') {
-    // A busy street: the full top row plus two bottom-row stalls, six in all.
-    build(world, 0, 'ramen');
-    build(world, 1, 'gyoza');
-    build(world, 2, 'tea');
-    build(world, 3, 'dessert');
-    build(world, 5, 'gyoza');
-    build(world, 6, 'dessert');
-    world.hire('chef');
-    world.hire('server');
-    world.hire('cleaner');
-    state.money = 1860;
-    state.time = 12;
-    runSeconds(world, 55);
-    // Guarantee the money shot: seated eaters with hearts at every stall that the
-    // live run left empty, a full queue with thought bubbles and patience meters,
-    // and tips in the air.
-    for (const slotIndex of [0, 1, 2, 3, 5, 6]) seatEatersIfEmpty(world, slotIndex);
-    const stall = state.slots[0];
-    if (stall.building) {
-      state.floats.push(
-        { x: stall.def.x + 60, y: 260, text: '+$11', color: '#f2c94c', life: 1.2 },
-        { x: stall.def.x + 180, y: 280, text: '+$9', color: '#f2c94c', life: 1.0 },
-      );
-      state.coins.push(
-        { x: stall.def.x + 80, y: 280, t: 0.35, dur: 0.8, wobble: 16 },
-        { x: stall.def.x + 150, y: 300, t: 0.5, dur: 0.8, wobble: -14 },
-      );
-    }
-    return { screen: SCREEN_PLAY, best: { day: 4, netWorth: 1860 } };
-  }
-
-  if (name === 'profit') {
-    build(world, 0, 'ramen');
-    build(world, 1, 'gyoza');
-    build(world, 2, 'tea');
-    world.hire('chef');
-    state.money = 900;
-    state.time = 4;
-    // Play a whole day through the real rules, then close it out for real.
-    runSeconds(world, 90);
-    if (state.screen !== SCREEN_PROFIT) world.endDay();
-    return { screen: SCREEN_PROFIT, best: { day: state.day - 1, netWorth: world.netWorth() } };
-  }
-
-  state.screen = SCREEN_TITLE;
-  return { screen: SCREEN_TITLE, best: { day: 0, netWorth: 0 } };
+export function stageShot(world, name, seed) {
+  world.rng = new Rng(seed);
+  const fn = STAGERS[name];
+  if (!fn) return false;
+  fn(world);
+  world.frozen = true;
+  world.animTime = 8; // fixed steam / bob phase, identical every capture
+  return true;
 }

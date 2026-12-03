@@ -1,79 +1,51 @@
-// Keyboard + mouse input, mapped to the game's 1280x720 logical field. Actions are edge
-// triggered: takeActions() returns what was pressed since the last call, then clears it.
+// Keyboard + mouse input for the canvas. The game polls this once per
+// frame: clicks are consumed as a list, keys as a pressed-this-frame set.
 
-export const ACTION_CONFIRM = 1 << 0;
-export const ACTION_PAUSE = 1 << 1;
-export const ACTION_MUTE = 1 << 2;
-export const ACTION_STAFF = 1 << 3;
-export const ACTION_CLOSE = 1 << 4;
-export const ACTION_SPEED = 1 << 5;
+export class Input {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.clicks = []; // {x, y} in canvas space, consumed each frame
+    this.pressed = new Set(); // key codes pressed since last poll
+    this.mouse = { x: 0, y: 0 };
 
-export function createInput(canvas, fieldWidth, fieldHeight) {
-  let actions = 0;
-  let click = null;
-  let mouse = { x: 0, y: 0, inside: false };
+    canvas.addEventListener('click', (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = ((ev.clientX - rect.left) / rect.width) * canvas.width;
+      const y = ((ev.clientY - rect.top) / rect.height) * canvas.height;
+      this.mouse = { x, y };
+      this.clicks.push({ x, y });
+    });
 
-  function toLogical(event) {
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: ((event.clientX - rect.left) / rect.width) * fieldWidth,
-      y: ((event.clientY - rect.top) / rect.height) * fieldHeight,
-    };
+    canvas.addEventListener('mousemove', (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      this.mouse = {
+        x: ((ev.clientX - rect.left) / rect.width) * canvas.width,
+        y: ((ev.clientY - rect.top) / rect.height) * canvas.height,
+      };
+    });
+
+    window.addEventListener('keydown', (ev) => {
+      if (ev.code === 'Tab') ev.preventDefault();
+      if (ev.repeat) return;
+      this.pressed.add(ev.code);
+    });
   }
 
-  window.addEventListener('keydown', (event) => {
-    if (event.repeat) return;
-    switch (event.key) {
-      case 'Enter':
-      case ' ':
-        actions |= ACTION_CONFIRM;
-        event.preventDefault();
-        break;
-      case 'p':
-      case 'P':
-      case 'Escape':
-        actions |= ACTION_PAUSE;
-        break;
-      case 'm':
-      case 'M':
-        actions |= ACTION_MUTE;
-        break;
-      case 'h':
-      case 'H':
-        actions |= ACTION_STAFF;
-        break;
-      case 'Tab':
-        actions |= ACTION_SPEED;
-        event.preventDefault();
-        break;
-      default:
-        break;
-    }
-  });
+  // All clicks since the last call; clears the queue.
+  takeClicks() {
+    const out = this.clicks;
+    this.clicks = [];
+    return out;
+  }
 
-  canvas.addEventListener('click', (event) => {
-    click = toLogical(event);
-  });
-  canvas.addEventListener('mousemove', (event) => {
-    mouse = { ...toLogical(event), inside: true };
-  });
-  canvas.addEventListener('mouseleave', () => {
-    mouse.inside = false;
-  });
+  // True if the key was pressed since the last call; clears the set.
+  takeKeys() {
+    const out = this.pressed;
+    this.pressed = new Set();
+    return out;
+  }
 
-  return {
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-    takeClick() {
-      const taken = click;
-      click = null;
-      return taken;
-    },
-    mouse() {
-      return mouse;
-    },
-  };
+  static inside(x, y, rect) {
+    return x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
+  }
 }

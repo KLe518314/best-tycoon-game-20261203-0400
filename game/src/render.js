@@ -1,36 +1,28 @@
-// Every pixel of STEAM & NOODLES is drawn here, in canvas vectors: night sky, lanterns,
-// wooden stalls with striped awnings, customers, steam, coins, hearts — no image files.
+// STEAM & NOODLES — all canvas drawing.
+// Pure drawing: reads world state, writes pixels. No sim logic here.
+// Deterministic: star positions come from a fixed seed, animation only
+// from world.animTime, never the wall clock.
 
 import {
-  BUILDINGS, BUILDING_ORDER, CUSTOMER, DAY_SECONDS, FIELD, FONT, LANE_Y,
-  PALETTE, SLOTS, SLOT_H, SLOT_W, STAFF, UPGRADE,
+  VIEW_W, VIEW_H, TOPBAR, TOPBAR_BUTTONS, PLOT_COLS, PLOT_W, PLOT_ROWS, PLOT_H,
+  BUILD_MENU, STALL_MENU, STALL_MENU_BUTTONS, STAFF_PANEL, PROFIT_PANEL,
+  NEXT_DAY_BUTTON, STALL_TYPES, STAFF_TYPES, STAFF_BY_ID, STALL_BY_ID,
+  plotRect, buildRowRect, buildButtonRect, staffRowRect, staffHireRect,
+  staffFireRect, fmtMoney, fmtSigned, clamp,
 } from './config.js';
+import { mulberry32 } from './random.js';
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PROFIT = 'profit';
-export const SCREEN_WIN = 'win';
-export const SCREEN_LOSE = 'lose';
-
-// Top-bar buttons, shared with main.js click handling.
-export const TOPBAR = {
-  staff: { x: 962, y: 12, w: 92, h: 40 },
-  speed: { x: 1062, y: 12, w: 58, h: 40 },
-  pause: { x: 1128, y: 12, w: 44, h: 40 },
-  mute: { x: 1180, y: 12, w: 44, h: 40 },
-};
-
-// Fixed stars for the night sky (deterministic, independent of the game RNG).
-const STARS = [];
-{
-  let s = 1234567;
-  const next = () => { s = (s * 1103515245 + 12345) & 0x7fffffff; return s / 0x7fffffff; };
-  for (let i = 0; i < 90; i += 1) {
-    STARS.push({ x: next() * FIELD.width, y: next() * 300, r: 0.6 + next() * 1.4, tw: next() * Math.PI * 2 });
+// Fixed starfield — same sky every run.
+const STARS = (() => {
+  const next = mulberry32(7);
+  const out = [];
+  for (let i = 0; i < 110; i++) {
+    out.push({ x: next() * VIEW_W, y: next() * 300, r: 0.6 + next() * 1.4, a: 0.25 + next() * 0.6 });
   }
-}
+  return out;
+})();
 
-function roundRect(ctx, x, y, w, h, r) {
+function rr(ctx, x, y, w, h, r) {
   ctx.beginPath();
   ctx.moveTo(x + r, y);
   ctx.arcTo(x + w, y, x + w, y + h, r);
@@ -40,958 +32,1083 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function text(ctx, str, x, y, size, color, align = 'left', bold = false, font = FONT) {
-  ctx.fillStyle = color;
-  ctx.font = `${bold ? '700' : '400'} ${size}px ${font}`;
-  ctx.textAlign = align;
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillText(str, x, y);
-}
-
-function money(n) {
-  return `$${Math.floor(n).toLocaleString('en-US')}`;
-}
-
-/** A red paper lantern with a gold band, swaying gently with `time`. */
-function drawLantern(ctx, x, y, scale, time, phase = 0) {
-  const sway = Math.sin(time * 0.9 + phase) * 2.5;
-  ctx.save();
-  ctx.translate(x + sway, y);
-  ctx.scale(scale, scale);
-  ctx.strokeStyle = '#3a2a1a';
-  ctx.lineWidth = 2;
+function star(ctx, x, y, r, fill) {
+  ctx.fillStyle = fill;
   ctx.beginPath();
-  ctx.moveTo(0, -26);
-  ctx.lineTo(0, -16);
-  ctx.stroke();
-  ctx.fillStyle = '#e0523d';
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 15, 18, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#c73e2c';
-  ctx.beginPath();
-  ctx.ellipse(-5, 0, 4, 18, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.ellipse(5, 0, 4, 18, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#f2c94c';
-  ctx.fillRect(-15, -4, 30, 5);
-  ctx.fillRect(-15, 8, 30, 3);
-  ctx.fillStyle = '#ffd98a';
-  ctx.beginPath();
-  ctx.ellipse(0, -2, 6, 9, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#f2c94c';
-  ctx.fillRect(-4, 17, 8, 4);
-  ctx.restore();
-}
-
-function drawHeart(ctx, x, y, size, color) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.scale(size / 10, size / 10);
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.moveTo(0, 3);
-  ctx.bezierCurveTo(-7, -4, -3, -9, 0, -4);
-  ctx.bezierCurveTo(3, -9, 7, -4, 0, 3);
-  ctx.fill();
-  ctx.restore();
-}
-
-/** A steaming ramen bowl, the game's mascot. */
-function drawBowl(ctx, x, y, scale, time) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.scale(scale, scale);
-  // Steam curls.
-  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
-  ctx.lineWidth = 3;
-  ctx.lineCap = 'round';
-  for (let i = -1; i <= 1; i += 1) {
-    const wob = Math.sin(time * 2 + i * 1.7) * 4;
-    ctx.beginPath();
-    ctx.moveTo(i * 14 + wob * 0.4, -34);
-    ctx.bezierCurveTo(i * 14 - 8 + wob, -46, i * 14 + 8 + wob, -54, i * 14 + wob, -64);
-    ctx.stroke();
+  for (let i = 0; i < 10; i++) {
+    const ang = (i * Math.PI) / 5 - Math.PI / 2;
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    const px = x + Math.cos(ang) * rad;
+    const py = y + Math.sin(ang) * rad;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
   }
-  // Chopsticks.
-  ctx.strokeStyle = '#8a5a2a';
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  ctx.moveTo(28, -52);
-  ctx.lineTo(52, -30);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(22, -54);
-  ctx.lineTo(48, -36);
-  ctx.stroke();
-  // Noodles.
-  ctx.strokeStyle = '#ffd98a';
-  ctx.lineWidth = 3;
-  for (let i = 0; i < 4; i += 1) {
-    ctx.beginPath();
-    ctx.moveTo(-26 + i * 14, -22);
-    ctx.quadraticCurveTo(-20 + i * 14, -30, -14 + i * 14, -22);
-    ctx.stroke();
-  }
-  // Bowl.
-  ctx.fillStyle = '#e0523d';
-  ctx.beginPath();
-  ctx.moveTo(-44, -20);
-  ctx.quadraticCurveTo(-40, 18, 0, 20);
-  ctx.quadraticCurveTo(40, 18, 44, -20);
   ctx.closePath();
   ctx.fill();
-  ctx.fillStyle = '#fff3e0';
-  ctx.fillRect(-44, -24, 88, 7);
-  ctx.fillStyle = '#f2c94c';
+}
+
+function drawLantern(ctx, x, y, s) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.fillStyle = '#c0392b';
   ctx.beginPath();
-  ctx.arc(0, 0, 9, 0, Math.PI * 2);
+  ctx.ellipse(0, 0, 15, 19, 0, 0, Math.PI * 2);
   ctx.fill();
+  ctx.fillStyle = '#f5c542';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 8, 12, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f5c542';
+  ctx.fillRect(-7, -24, 14, 6);
+  ctx.fillRect(-7, 18, 14, 6);
+  ctx.strokeStyle = '#f5c542';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, -24);
+  ctx.lineTo(0, -30);
+  ctx.stroke();
+  ctx.fillStyle = '#e8b64c';
+  ctx.fillRect(-2, 24, 4, 10);
   ctx.restore();
 }
 
-/** A small food icon for a building type, drawn at (x, y) with radius ~`r`. */
-export function drawFoodIcon(ctx, key, x, y, r) {
+function drawDishIcon(ctx, typeId, x, y, s) {
   ctx.save();
   ctx.translate(x, y);
-  if (key === 'ramen') {
-    ctx.fillStyle = '#e0523d';
+  ctx.scale(s, s);
+  if (typeId === 'ramen') {
+    ctx.fillStyle = '#e05a4e';
     ctx.beginPath();
-    ctx.moveTo(-r, -r * 0.2);
-    ctx.quadraticCurveTo(-r * 0.8, r * 0.9, 0, r * 0.9);
-    ctx.quadraticCurveTo(r * 0.8, r * 0.9, r, -r * 0.2);
+    ctx.moveTo(-16, 0);
+    ctx.quadraticCurveTo(0, 26, 16, 0);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = '#fff3e0';
-    ctx.fillRect(-r, -r * 0.45, r * 2, r * 0.3);
-    ctx.strokeStyle = '#8a5a2a';
-    ctx.lineWidth = r * 0.16;
+    ctx.fillStyle = '#f5f0e6';
+    ctx.fillRect(-18, -3, 36, 5);
+    ctx.strokeStyle = '#ffd76a';
+    ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.moveTo(r * 0.2, -r * 1.1);
-    ctx.lineTo(r * 0.8, -r * 0.4);
+    ctx.moveTo(-10, -4);
+    ctx.quadraticCurveTo(-5, -10, 0, -4);
+    ctx.quadraticCurveTo(5, -10, 10, -4);
     ctx.stroke();
-  } else if (key === 'gyoza') {
-    ctx.fillStyle = '#f2d8a0';
+    ctx.fillStyle = '#f5c542';
     ctx.beginPath();
-    ctx.arc(0, r * 0.25, r * 0.95, Math.PI, 0);
+    ctx.arc(6, 6, 4, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (typeId === 'gyoza') {
+    ctx.fillStyle = '#f2e3c8';
+    ctx.beginPath();
+    ctx.moveTo(-17, 4);
+    ctx.quadraticCurveTo(0, -16, 17, 4);
     ctx.closePath();
     ctx.fill();
-    ctx.strokeStyle = '#c9971f';
-    ctx.lineWidth = r * 0.12;
-    for (let i = -2; i <= 2; i += 1) {
+    ctx.strokeStyle = '#c98d5f';
+    ctx.lineWidth = 2;
+    for (let i = -2; i <= 2; i++) {
       ctx.beginPath();
-      ctx.moveTo(i * r * 0.32, -r * 0.55);
-      ctx.lineTo(i * r * 0.32, -r * 0.2);
+      ctx.moveTo(i * 6, -6);
+      ctx.lineTo(i * 6, -1);
       ctx.stroke();
     }
-  } else if (key === 'tea') {
-    ctx.fillStyle = '#43a884';
+  } else if (typeId === 'tea') {
+    ctx.fillStyle = '#4fb286';
+    ctx.fillRect(-13, -8, 26, 20);
     ctx.beginPath();
-    ctx.moveTo(-r * 0.7, -r * 0.6);
-    ctx.lineTo(r * 0.7, -r * 0.6);
-    ctx.lineTo(r * 0.5, r * 0.8);
-    ctx.lineTo(-r * 0.5, r * 0.8);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = '#43a884';
-    ctx.lineWidth = r * 0.22;
-    ctx.beginPath();
-    ctx.arc(r * 0.85, 0, r * 0.4, -Math.PI / 2, Math.PI / 2);
+    ctx.arc(15, 2, 7, -Math.PI / 2, Math.PI / 2);
+    ctx.strokeStyle = '#4fb286';
+    ctx.lineWidth = 4;
     ctx.stroke();
-    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-    ctx.lineWidth = r * 0.12;
+    ctx.strokeStyle = '#dcefe6';
+    ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(-r * 0.2, -r * 0.8);
-    ctx.quadraticCurveTo(r * 0.2, -r * 1.1, 0, -r * 1.3);
+    ctx.moveTo(-6, -12);
+    ctx.quadraticCurveTo(-9, -18, -5, -22);
     ctx.stroke();
   } else {
     // dessert: ice-cream cone
-    ctx.fillStyle = '#d06aa9';
+    ctx.fillStyle = '#e8b64c';
     ctx.beginPath();
-    ctx.arc(0, -r * 0.25, r * 0.7, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#fff3e0';
-    ctx.beginPath();
-    ctx.arc(-r * 0.25, -r * 0.45, r * 0.18, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#e8a13a';
-    ctx.beginPath();
-    ctx.moveTo(-r * 0.6, r * 0.35);
-    ctx.lineTo(r * 0.6, r * 0.35);
-    ctx.lineTo(0, r * 1.05);
+    ctx.moveTo(-11, 2);
+    ctx.lineTo(11, 2);
+    ctx.lineTo(0, 20);
     ctx.closePath();
     ctx.fill();
+    ctx.fillStyle = '#b678c9';
+    ctx.beginPath();
+    ctx.arc(0, -2, 12, Math.PI, 0);
+    ctx.fill();
+    ctx.fillStyle = '#f5f0e6';
+    ctx.beginPath();
+    ctx.arc(4, -8, 3, 0, Math.PI * 2);
+    ctx.fill();
   }
   ctx.restore();
 }
 
-function drawSky(ctx, time) {
-  const grad = ctx.createLinearGradient(0, 0, 0, FIELD.height);
-  grad.addColorStop(0, PALETTE.skyTop);
-  grad.addColorStop(0.45, PALETTE.skyMid);
-  grad.addColorStop(1, PALETTE.skyLow);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  // Stars.
-  for (const star of STARS) {
-    const alpha = 0.35 + 0.45 * Math.abs(Math.sin(time * 0.7 + star.tw));
-    ctx.fillStyle = `rgba(255,244,214,${alpha.toFixed(2)})`;
-    ctx.beginPath();
-    ctx.arc(star.x, star.y, star.r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // Moon.
-  ctx.fillStyle = '#ffeec2';
-  ctx.beginPath();
-  ctx.arc(1140, 92, 34, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#f2d8a0';
-  ctx.beginPath();
-  ctx.arc(1128, 84, 7, 0, Math.PI * 2);
-  ctx.arc(1150, 100, 5, 0, Math.PI * 2);
-  ctx.fill();
-  // Lantern strings across the sky.
-  ctx.strokeStyle = '#1d1430';
-  ctx.lineWidth = 2;
-  for (const [x0, x1, y0] of [[60, 620, 66], [660, 1240, 60]]) {
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.quadraticCurveTo((x0 + x1) / 2, y0 + 34, x1, y0);
-    ctx.stroke();
-    const n = 5;
-    for (let i = 1; i <= n; i += 1) {
-      const t = i / (n + 1);
-      const x = x0 + (x1 - x0) * t;
-      const y = y0 + 34 * 2 * t * (1 - t) * 2 + 8;
-      drawLantern(ctx, x, y + 14, 0.55, time, i * 1.3);
-    }
-  }
-}
-
-function drawGround(ctx) {
-  // Street band.
-  ctx.fillStyle = PALETTE.street;
-  ctx.fillRect(0, 300, FIELD.width, 96);
-  ctx.fillStyle = PALETTE.streetLine;
-  for (let x = 0; x < FIELD.width; x += 64) {
-    ctx.fillRect(x + 8, 344, 44, 4);
-  }
-  // Sidewalk strips top and bottom.
-  ctx.fillStyle = '#3a2440';
-  ctx.fillRect(0, 64, FIELD.width, 44);
-  ctx.fillRect(0, 600, FIELD.width, 120);
-  ctx.fillStyle = '#4a2f4e';
-  ctx.fillRect(0, 600, FIELD.width, 6);
-  // Scattered crates and a potted plant for dressing.
-  ctx.fillStyle = PALETTE.woodDark;
-  ctx.fillRect(28, 640, 34, 26);
-  ctx.fillRect(1230, 636, 30, 30);
-  ctx.strokeStyle = PALETTE.woodLight;
-  ctx.lineWidth = 2;
-  ctx.strokeRect(28, 640, 34, 26);
-  ctx.strokeRect(1230, 636, 30, 30);
-}
-
-function drawEmptySlot(ctx, slot, time, hovered) {
-  const { x, y } = slot.def;
+function drawPerson(ctx, x, y, skin, shirt, hair, bob, opts = {}) {
+  const bounce = Math.sin(bob) * 1.5;
   ctx.save();
-  ctx.strokeStyle = hovered ? '#ffd98a' : '#8a6a9a';
-  ctx.lineWidth = hovered ? 3 : 2;
-  ctx.setLineDash([10, 8]);
-  roundRect(ctx, x, y, SLOT_W, SLOT_H, 12);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillStyle = 'rgba(0,0,0,0.25)';
-  roundRect(ctx, x, y, SLOT_W, SLOT_H, 12);
-  ctx.fill();
-  // Wooden sign post.
-  ctx.fillStyle = PALETTE.woodDark;
-  ctx.fillRect(x + SLOT_W / 2 - 4, y + 78, 8, 52);
-  ctx.fillStyle = PALETTE.wood;
-  roundRect(ctx, x + SLOT_W / 2 - 62, y + 56, 124, 34, 6);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.woodDark;
-  ctx.lineWidth = 2;
-  roundRect(ctx, x + SLOT_W / 2 - 62, y + 56, 124, 34, 6);
-  ctx.stroke();
-  text(ctx, 'EMPTY PLOT', x + SLOT_W / 2, y + 79, 15, PALETTE.cream, 'center', true);
-  text(ctx, 'Click to build', x + SLOT_W / 2, y + 130, 14, hovered ? '#ffd98a' : PALETTE.muted, 'center');
-  // Hammer + nails doodle.
-  ctx.strokeStyle = '#c9b8d6';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(x + 34, y + 30);
-  ctx.lineTo(x + 52, y + 14);
-  ctx.stroke();
-  ctx.fillStyle = '#c9b8d6';
-  ctx.fillRect(x + 46, y + 8, 16, 8);
-  ctx.restore();
-}
-
-function drawStall(ctx, slot, state) {
-  const building = slot.building;
-  const def = BUILDINGS[building.type];
-  const { x, y } = slot.def;
-  const time = state.time;
-  ctx.save();
-  // Awning: striped, always on the street-facing top edge of the stall.
-  const awnY = y - 6;
-  const awnH = 30;
-  const stripes = 7;
-  for (let i = 0; i < stripes; i += 1) {
-    ctx.fillStyle = def.awning[i % 2];
-    const sx = x + (i * SLOT_W) / stripes;
-    ctx.beginPath();
-    ctx.moveTo(sx, awnY);
-    ctx.lineTo(sx + SLOT_W / stripes, awnY);
-    ctx.lineTo(sx + SLOT_W / stripes + 6, awnY + awnH);
-    ctx.lineTo(sx + 6, awnY + awnH);
-    ctx.closePath();
-    ctx.fill();
-  }
-  ctx.strokeStyle = 'rgba(0,0,0,0.35)';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(x, awnY, SLOT_W, awnH);
-  // Counter and body.
-  const bodyY = y + 26;
-  const bodyH = SLOT_H - 58;
-  ctx.fillStyle = PALETTE.wood;
-  roundRect(ctx, x + 6, bodyY, SLOT_W - 12, bodyH, 8);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.woodDark;
-  ctx.lineWidth = 2;
-  for (let i = 1; i < 5; i += 1) {
-    ctx.beginPath();
-    ctx.moveTo(x + 6 + (i * (SLOT_W - 12)) / 5, bodyY + 4);
-    ctx.lineTo(x + 6 + (i * (SLOT_W - 12)) / 5, bodyY + bodyH - 4);
-    ctx.stroke();
-  }
-  // Counter top.
-  ctx.fillStyle = PALETTE.woodLight;
-  roundRect(ctx, x, bodyY + bodyH - 14, SLOT_W, 16, 6);
-  ctx.fill();
-  // Hanging sign with the stall name.
-  const signY = y + 24;
-  ctx.fillStyle = def.sign;
-  roundRect(ctx, x + SLOT_W / 2 - 72, signY, 144, 24, 8);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.woodDark;
-  ctx.lineWidth = 2;
-  roundRect(ctx, x + SLOT_W / 2 - 72, signY, 144, 24, 8);
-  ctx.stroke();
-  text(ctx, def.name.toUpperCase(), x + SLOT_W / 2, signY + 17, 13, '#3a2415', 'center', true);
-  // Food icon on the counter + price tag.
-  drawFoodIcon(ctx, building.type, x + 44, bodyY + bodyH - 34, 20);
-  text(ctx, `${money(priceOf(state, building))} / dish`, x + 74, bodyY + bodyH - 26, 14, PALETTE.cream, 'left', true);
-  // Level star.
-  if (building.level > 1) {
-    ctx.fillStyle = PALETTE.gold;
-    ctx.beginPath();
-    ctx.arc(x + SLOT_W - 24, bodyY + bodyH - 34, 11, 0, Math.PI * 2);
-    ctx.fill();
-    text(ctx, '★', x + SLOT_W - 24, bodyY + bodyH - 29, 15, '#7a4a00', 'center', true);
-    text(ctx, 'UPGRADED', x + SLOT_W - 24, bodyY + bodyH - 52, 10, PALETTE.gold, 'center', true);
-  }
-  // Cooking progress bar + label, clear of the sign and the price.
-  if (building.cooking) {
-    const frac = 1 - building.cooking.left / building.cooking.total;
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    roundRect(ctx, x + 96, y + 54, 104, 10, 5);
-    ctx.fill();
-    ctx.fillStyle = '#ffb347';
-    roundRect(ctx, x + 98, y + 56, 100 * Math.max(0, Math.min(1, frac)), 6, 3);
-    ctx.fill();
-    text(ctx, 'COOKING', x + 148, y + 76, 10, '#ffd98a', 'center', true);
-  } else if (building.serving) {
-    text(ctx, 'SERVING…', x + 148, y + 76, 11, '#7ddc8a', 'center', true);
-  }
-  // Queue length pips, top-right beside the sign.
-  for (let i = 0; i < CUSTOMER.maxQueue; i += 1) {
-    ctx.fillStyle = i < building.queue.length ? '#ff7ab8' : 'rgba(255,255,255,0.22)';
-    ctx.beginPath();
-    ctx.arc(x + SLOT_W - 20 - i * 18, bodyY + 14, 6, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // A lantern on the stall's corner.
-  drawLantern(ctx, x + SLOT_W - 14, y + 44, 0.5, time, x);
-  ctx.restore();
-}
-
-function priceOf(state, building) {
-  return BUILDINGS[building.type].price + (building.level > 1 ? UPGRADE.priceBonus : 0);
-}
-
-function drawCustomer(ctx, customer, state) {
-  const bob = Math.sin(customer.bob) * 2;
-  const x = customer.x;
-  const y = customer.y + bob * 0.4;
-  ctx.save();
-  // Shadow.
+  ctx.translate(x, y + bounce);
+  // shadow
   ctx.fillStyle = 'rgba(0,0,0,0.3)';
   ctx.beginPath();
-  ctx.ellipse(x, customer.y + 16, 12, 4, 0, 0, Math.PI * 2);
+  ctx.ellipse(0, 2 - bounce, 13, 4, 0, 0, Math.PI * 2);
   ctx.fill();
-  // Body.
-  ctx.fillStyle = customer.shirt;
-  roundRect(ctx, x - 11, y - 2, 22, 20, 7);
+  // stool under a seated eater, so they read as sitting, not floating
+  if (opts.eating) {
+    ctx.fillStyle = '#8a5f3c';
+    rr(ctx, -13, -3, 26, 7, 3);
+    ctx.fill();
+    ctx.fillStyle = '#6b4a2f';
+    ctx.fillRect(-2, 4, 4, 4);
+  }
+  // body
+  ctx.fillStyle = shirt;
+  rr(ctx, -11, -24, 22, 24, 8);
   ctx.fill();
-  // Head.
-  ctx.fillStyle = customer.skin;
+  // head
+  ctx.fillStyle = skin;
   ctx.beginPath();
-  ctx.arc(x, y - 12, 10, 0, Math.PI * 2);
+  ctx.arc(0, -31, 9.5, 0, Math.PI * 2);
   ctx.fill();
-  // Hair.
-  ctx.fillStyle = customer.hair;
+  // hair cap
+  ctx.fillStyle = hair;
   ctx.beginPath();
-  ctx.arc(x, y - 14, 10, Math.PI, 0);
+  ctx.arc(0, -33, 9.5, Math.PI, 0);
   ctx.fill();
-  // Eyes.
-  ctx.fillStyle = '#241a33';
-  ctx.beginPath();
-  ctx.arc(x - 3.5, y - 11, 1.4, 0, Math.PI * 2);
-  ctx.arc(x + 3.5, y - 11, 1.4, 0, Math.PI * 2);
-  ctx.fill();
-  if (customer.angry) {
-    ctx.strokeStyle = '#241a33';
-    ctx.lineWidth = 1.6;
+  ctx.fillRect(-9.5, -34, 19, 3);
+  // eating: hold a bowl
+  if (opts.eating) {
+    ctx.fillStyle = '#e05a4e';
     ctx.beginPath();
-    ctx.moveTo(x - 5, y - 3);
-    ctx.lineTo(x + 5, y - 3);
-    ctx.stroke();
-  }
-  // Patience bar while waiting.
-  if (customer.state === 'queue' || customer.state === 'toQueue') {
-    const frac = Math.max(0, customer.patience / customer.maxPatience);
-    const color = frac > 0.5 ? '#7ddc8a' : frac > 0.25 ? '#f2c94c' : '#e0523d';
-    ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    roundRect(ctx, x - 18, y - 34, 36, 6, 3);
-    ctx.fill();
-    ctx.fillStyle = color;
-    roundRect(ctx, x - 17, y - 33, 34 * frac, 4, 2);
-    ctx.fill();
-    // Thought bubble with the order.
-    if (customer.order) {
-      ctx.fillStyle = 'rgba(255,247,234,0.95)';
-      ctx.beginPath();
-      ctx.arc(x + 20, y - 40, 13, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(x + 12, y - 30, 4, 0, Math.PI * 2);
-      ctx.fill();
-      drawFoodIcon(ctx, customer.order, x + 20, y - 40, 9);
-    }
-  }
-  // Hearts while eating.
-  if (customer.state === 'eat' || customer.state === 'toSeat') {
-    const t = state.time * 2;
-    drawHeart(ctx, x - 8, y - 34 + Math.sin(t) * 2, 9, '#ff7ab8');
-    drawHeart(ctx, x + 9, y - 38 + Math.cos(t * 1.3) * 2, 7, '#ff9ec7');
-    // A bowl on the counter in front of them.
-    drawFoodIcon(ctx, customer.order || 'ramen', x, y + 8, 8);
-  }
-  ctx.restore();
-}
-
-/** The chef / server / cleaner figures that make the market feel staffed. */
-function drawStaffFigures(ctx, state) {
-  const built = state.slots.filter((s) => s.building);
-  if (built.length === 0) return;
-  const first = built[0];
-  if (state.staff.chef > 0) {
-    // Chef beside the first stall, stirring a pot on the street side.
-    const topRow = first.def.y < 300;
-    const fx = first.def.x + SLOT_W + 16;
-    const fy = topRow ? first.def.y + SLOT_H + 26 : first.def.y - 26;
-    ctx.save();
-    // Pot with steam.
-    ctx.fillStyle = '#3a3a4a';
-    ctx.beginPath();
-    ctx.arc(fx - 26, fy + 12, 11, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(fx - 26, fy - 2);
-    ctx.quadraticCurveTo(fx - 30, fy - 10, fx - 26, fy - 16);
-    ctx.stroke();
-    // Body and head.
-    ctx.fillStyle = '#fff3e0';
-    roundRect(ctx, fx - 12, fy - 14, 24, 30, 7);
-    ctx.fill();
-    ctx.fillStyle = '#f2c89b';
-    ctx.beginPath();
-    ctx.arc(fx, fy - 20, 9, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#fff3e0';
-    ctx.beginPath();
-    ctx.arc(fx, fy - 26, 10, Math.PI, 0);
-    ctx.fill();
-    ctx.fillRect(fx - 10, fy - 32, 20, 8);
-    // Arm stirring toward the pot.
-    ctx.strokeStyle = '#8a5a2a';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(fx - 12, fy - 2);
-    ctx.lineTo(fx - 24, fy + 8 + Math.sin(state.time * 6) * 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-  if (state.staff.server > 0) {
-    // Server strolling the lane with a bowl.
-    const sx = 200 + ((state.time * 55) % 900);
-    const sy = LANE_Y + 46;
-    ctx.save();
-    ctx.fillStyle = '#5cc8ff';
-    roundRect(ctx, sx - 11, sy - 2, 22, 20, 7);
-    ctx.fill();
-    ctx.fillStyle = '#f2c89b';
-    ctx.beginPath();
-    ctx.arc(sx, sy - 12, 10, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#2b2118';
-    ctx.beginPath();
-    ctx.arc(sx, sy - 14, 10, Math.PI, 0);
-    ctx.fill();
-    drawFoodIcon(ctx, 'ramen', sx + 16, sy - 8, 9);
-    ctx.restore();
-  }
-  if (state.staff.cleaner > 0) {
-    const cx = 1120;
-    const cy = 640;
-    ctx.save();
-    ctx.fillStyle = '#7ddc8a';
-    roundRect(ctx, cx - 11, cy - 2, 22, 20, 7);
-    ctx.fill();
-    ctx.fillStyle = '#e0a878';
-    ctx.beginPath();
-    ctx.arc(cx, cy - 12, 10, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#6b6b6b';
-    ctx.beginPath();
-    ctx.arc(cx, cy - 14, 10, Math.PI, 0);
-    ctx.fill();
-    ctx.strokeStyle = '#8a5a2a';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(cx + 12, cy - 16);
-    ctx.lineTo(cx + 22, cy + 10);
-    ctx.stroke();
-    ctx.fillStyle = '#f2c94c';
-    ctx.beginPath();
-    ctx.moveTo(cx + 22, cy + 10);
-    ctx.lineTo(cx + 16, cy + 18);
-    ctx.lineTo(cx + 28, cy + 18);
+    ctx.moveTo(-8, -14);
+    ctx.quadraticCurveTo(0, -2, 8, -14);
     ctx.closePath();
     ctx.fill();
-    ctx.restore();
-  }
-}
-
-function drawTopBar(ctx, state, muted) {
-  ctx.fillStyle = '#1d1430';
-  ctx.fillRect(0, 0, FIELD.width, 64);
-  ctx.fillStyle = '#3a2060';
-  ctx.fillRect(0, 60, FIELD.width, 4);
-  // Neon logo.
-  ctx.save();
-  ctx.shadowColor = '#ff5e78';
-  ctx.shadowBlur = 14;
-  text(ctx, 'STEAM & NOODLES', 18, 40, 24, '#ff8fb0', 'left', true);
-  ctx.restore();
-  // Money.
-  ctx.fillStyle = PALETTE.gold;
-  ctx.beginPath();
-  ctx.arc(318, 32, 13, 0, Math.PI * 2);
-  ctx.fill();
-  text(ctx, '$', 318, 37, 15, '#7a4a00', 'center', true);
-  text(ctx, money(state.money), 338, 40, 26, PALETTE.gold, 'left', true);
-  // Day + progress. On the profit screen the day has already rolled over (day + 1,
-  // clock reset), so show the day the report covers, with a full bar and "complete"
-  // instead of a fresh "90s left" countdown.
-  const onProfit = state.screen === SCREEN_PROFIT && state.lastReport;
-  const dayShown = onProfit ? state.lastReport.day : state.day;
-  text(ctx, `DAY ${dayShown}`, 500, 28, 18, PALETTE.text, 'left', true);
-  const frac = state.screen === 'play' ? state.dayTime / DAY_SECONDS : onProfit ? 1 : 0;
-  ctx.fillStyle = 'rgba(255,255,255,0.18)';
-  roundRect(ctx, 500, 36, 130, 10, 5);
-  ctx.fill();
-  ctx.fillStyle = '#ffb347';
-  roundRect(ctx, 502, 38, 126 * Math.max(0, Math.min(1, frac)), 6, 3);
-  ctx.fill();
-  text(ctx, onProfit ? 'complete' : `${Math.max(0, Math.ceil(DAY_SECONDS - state.dayTime))}s left`, 640, 46, 13, PALETTE.muted, 'left');
-  // Net worth.
-  text(ctx, `WORTH ${money(state.netWorth)}`, 730, 40, 18, '#7ddc8a', 'left', true);
-  // Buttons.
-  drawTopButton(ctx, TOPBAR.staff, 'STAFF (H)');
-  drawTopButton(ctx, TOPBAR.speed, `${state.ui.speed}x`);
-  drawTopButton(ctx, TOPBAR.pause, state.ui.paused ? '▶' : '❚❚');
-  drawTopButton(ctx, TOPBAR.mute, muted ? 'MUT' : 'SND');
-}
-
-function drawTopButton(ctx, rect, label) {
-  ctx.fillStyle = '#3a2060';
-  roundRect(ctx, rect.x, rect.y, rect.w, rect.h, 8);
-  ctx.fill();
-  ctx.strokeStyle = '#6b4a8a';
-  ctx.lineWidth = 1.5;
-  roundRect(ctx, rect.x, rect.y, rect.w, rect.h, 8);
-  ctx.stroke();
-  text(ctx, label, rect.x + rect.w / 2, rect.y + rect.h / 2 + 5, 13, PALETTE.text, 'center', true);
-}
-
-function drawBuildMenu(ctx, state) {
-  const slotIndex = state.ui.buildMenu;
-  if (slotIndex < 0) return;
-  ctx.fillStyle = 'rgba(10,6,24,0.6)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  const panel = { x: 330, y: 110, w: 620, h: 500 };
-  ctx.fillStyle = PALETTE.panel;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 16);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.panelEdge;
-  ctx.lineWidth = 2;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 16);
-  ctx.stroke();
-  text(ctx, 'BUILD ON THIS PLOT', panel.x + panel.w / 2, panel.y + 40, 24, PALETTE.text, 'center', true);
-  text(ctx, `Plot ${slotIndex + 1} of 8 — pick a stall`, panel.x + panel.w / 2, panel.y + 64, 14, PALETTE.muted, 'center');
-  BUILDING_ORDER.forEach((key, i) => {
-    const def = BUILDINGS[key];
-    const rowY = panel.y + 84 + i * 100;
-    const row = { x: panel.x + 20, y: rowY, w: panel.w - 40, h: 88 };
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.02)';
-    roundRect(ctx, row.x, row.y, row.w, row.h, 10);
-    ctx.fill();
-    drawFoodIcon(ctx, key, row.x + 44, row.y + 44, 26);
-    text(ctx, def.name, row.x + 84, row.y + 30, 19, PALETTE.text, 'left', true);
-    text(ctx, def.blurb, row.x + 84, row.y + 52, 13, PALETTE.muted, 'left');
-    text(ctx, `${money(def.price)} / dish · cooks in ${def.cookTime}s`, row.x + 84, row.y + 72, 13, '#ffd98a', 'left');
-    const afford = state.money >= def.cost;
-    ctx.fillStyle = afford ? def.color : '#5a4a6a';
-    roundRect(ctx, row.x + row.w - 150, row.y + 20, 130, 48, 10);
-    ctx.fill();
-    text(ctx, `BUILD ${money(def.cost)}`, row.x + row.w - 85, row.y + 50, 15, '#fff', 'center', true);
-  });
-  text(ctx, 'Click a stall to build it · Esc to close', panel.x + panel.w / 2, panel.y + panel.h - 14, 13, PALETTE.muted, 'center');
-}
-
-function drawStallPanel(ctx, state) {
-  const slotIndex = state.ui.stallPanel;
-  if (slotIndex < 0) return;
-  const slot = state.slots[slotIndex];
-  if (!slot || !slot.building) return;
-  const building = slot.building;
-  const def = BUILDINGS[building.type];
-  ctx.fillStyle = 'rgba(10,6,24,0.6)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  const panel = { x: 440, y: 170, w: 400, h: 380 };
-  ctx.fillStyle = PALETTE.panel;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 16);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.panelEdge;
-  ctx.lineWidth = 2;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 16);
-  ctx.stroke();
-  drawFoodIcon(ctx, building.type, panel.x + panel.w / 2, panel.y + 64, 34);
-  text(ctx, def.name, panel.x + panel.w / 2, panel.y + 132, 24, PALETTE.text, 'center', true);
-  text(ctx, building.level > 1 ? '★ UPGRADED — faster cooking, +$2 per dish' : 'Level 1 stall', panel.x + panel.w / 2, panel.y + 158, 14, PALETTE.muted, 'center');
-  text(ctx, `Served today: ${building.served} dishes`, panel.x + panel.w / 2, panel.y + 192, 15, PALETTE.text, 'center');
-  text(ctx, `Revenue today: ${money(building.revenue)}`, panel.x + panel.w / 2, panel.y + 216, 15, PALETTE.gold, 'center');
-  text(ctx, `Queue: ${building.queue.length} waiting`, panel.x + panel.w / 2, panel.y + 240, 15, PALETTE.text, 'center');
-  if (building.level <= 1) {
-    const afford = state.money >= UPGRADE.cost;
-    ctx.fillStyle = afford ? '#3f9e7a' : '#5a4a6a';
-    roundRect(ctx, panel.x + 40, panel.y + 264, 320, 44, 10);
-    ctx.fill();
-    text(ctx, `UPGRADE ${money(UPGRADE.cost)} — faster + pricier`, panel.x + panel.w / 2, panel.y + 292, 15, '#fff', 'center', true);
-  } else {
-    text(ctx, 'Fully upgraded!', panel.x + panel.w / 2, panel.y + 292, 15, PALETTE.gold, 'center', true);
-  }
-  ctx.fillStyle = '#8a3a2a';
-  roundRect(ctx, panel.x + 40, panel.y + 318, 320, 36, 10);
-  ctx.fill();
-  text(ctx, `DEMOLISH (refund ${money(UPGRADE.refund)})`, panel.x + panel.w / 2, panel.y + 342, 14, '#fff', 'center', true);
-  text(ctx, 'Esc to close', panel.x + panel.w / 2, panel.y + panel.h - 12, 13, PALETTE.muted, 'center');
-}
-
-function drawStaffPanel(ctx, state) {
-  if (!state.ui.staffPanel) return;
-  ctx.fillStyle = 'rgba(10,6,24,0.6)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  const panel = { x: 380, y: 140, w: 520, h: 420 };
-  ctx.fillStyle = PALETTE.panel;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 16);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.panelEdge;
-  ctx.lineWidth = 2;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 16);
-  ctx.stroke();
-  text(ctx, 'HIRE STAFF', panel.x + panel.w / 2, panel.y + 40, 24, PALETTE.text, 'center', true);
-  text(ctx, 'Wages are paid at the end of every day', panel.x + panel.w / 2, panel.y + 64, 14, PALETTE.muted, 'center');
-  const order = ['chef', 'server', 'cleaner'];
-  order.forEach((key, i) => {
-    const def = STAFF[key];
-    const rowY = panel.y + 84 + i * 96;
-    const row = { x: panel.x + 20, y: rowY, w: panel.w - 40, h: 84 };
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.02)';
-    roundRect(ctx, row.x, row.y, row.w, row.h, 10);
-    ctx.fill();
-    text(ctx, `${def.name}  ×${state.staff[key]}`, row.x + 20, row.y + 30, 19, PALETTE.text, 'left', true);
-    text(ctx, def.desc, row.x + 20, row.y + 54, 13, PALETTE.muted, 'left');
-    text(ctx, `${money(def.wage)} / day`, row.x + 20, row.y + 74, 13, '#ffd98a', 'left');
-    ctx.fillStyle = '#3f9e7a';
-    roundRect(ctx, row.x + row.w - 150, row.y + 16, 66, 40, 8);
-    ctx.fill();
-    text(ctx, 'HIRE', row.x + row.w - 117, row.y + 42, 14, '#fff', 'center', true);
-    ctx.fillStyle = state.staff[key] > 0 ? '#8a3a2a' : '#5a4a6a';
-    roundRect(ctx, row.x + row.w - 76, row.y + 16, 66, 40, 8);
-    ctx.fill();
-    text(ctx, 'FIRE', row.x + row.w - 43, row.y + 42, 14, '#fff', 'center', true);
-  });
-  const wages = STAFF.chef.wage * state.staff.chef + STAFF.server.wage * state.staff.server + STAFF.cleaner.wage * state.staff.cleaner;
-  text(ctx, `Total wages: ${money(wages)} / day`, panel.x + panel.w / 2, panel.y + panel.h - 40, 16, PALETTE.gold, 'center', true);
-  text(ctx, 'H or Esc to close', panel.x + panel.w / 2, panel.y + panel.h - 14, 13, PALETTE.muted, 'center');
-}
-
-function drawCoins(ctx, state) {
-  for (const coin of state.coins) {
-    const t = coin.t;
-    const x = 90 + (coin.x - 90) * (1 - t) + coin.wobble * Math.sin(t * Math.PI);
-    const y = 32 + (coin.y - 32) * (1 - t) - Math.sin(t * Math.PI) * 70;
-    ctx.fillStyle = PALETTE.gold;
-    ctx.beginPath();
-    ctx.arc(x, y, 10, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = PALETTE.goldDark;
+    ctx.strokeStyle = '#ffd76a';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(x, y, 10, 0, Math.PI * 2);
+    ctx.moveTo(-6, -26);
+    ctx.lineTo(6, -14);
     ctx.stroke();
-    text(ctx, '$', x, y + 5, 12, '#7a4a00', 'center', true);
   }
+  // angry mark
+  if (opts.angry) {
+    ctx.fillStyle = '#ff5a4e';
+    ctx.font = 'bold 16px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('!', 16, -42);
+  }
+  ctx.restore();
 }
 
-function drawFloats(ctx, state) {
-  for (const float of state.floats) {
-    ctx.globalAlpha = Math.max(0, Math.min(1, float.life));
-    text(ctx, float.text, float.x, float.y, 18, float.color, 'center', true);
-  }
-  ctx.globalAlpha = 1;
+function drawChef(ctx, x, y) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(0, 2, 14, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f5f0e6';
+  rr(ctx, -12, -26, 24, 26, 8);
+  ctx.fill();
+  ctx.fillStyle = '#f2c79b';
+  ctx.beginPath();
+  ctx.arc(0, -33, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(-4, -44, 6, 0, Math.PI * 2);
+  ctx.arc(4, -44, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(-10, -46, 20, 8);
+  ctx.restore();
 }
 
-function drawSteam(ctx, state) {
-  for (const puff of state.steam) {
-    const alpha = Math.max(0, puff.life / puff.maxLife) * 0.5;
-    ctx.fillStyle = `rgba(255,255,255,${alpha.toFixed(2)})`;
+function drawServer(ctx, x, y) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(0, 2, 14, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#7fd4c0';
+  rr(ctx, -11, -26, 22, 26, 8);
+  ctx.fill();
+  ctx.fillStyle = '#f2c79b';
+  ctx.beginPath();
+  ctx.arc(0, -33, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#2b2118';
+  ctx.beginPath();
+  ctx.arc(0, -35, 9, Math.PI, 0);
+  ctx.fill();
+  ctx.fillStyle = '#e05a4e';
+  ctx.beginPath();
+  ctx.moveTo(8, -16);
+  ctx.quadraticCurveTo(14, -6, 8, -8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawCleaner(ctx, x, y) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(0, 2, 14, 4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#9ed48a';
+  rr(ctx, -11, -26, 22, 26, 8);
+  ctx.fill();
+  ctx.fillStyle = '#c98d5f';
+  ctx.beginPath();
+  ctx.arc(0, -33, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#6e6e6e';
+  ctx.beginPath();
+  ctx.arc(0, -35, 9, Math.PI, 0);
+  ctx.fill();
+  ctx.strokeStyle = '#c98d5f';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(12, -22);
+  ctx.lineTo(22, 4);
+  ctx.stroke();
+  ctx.fillStyle = '#e8b64c';
+  ctx.beginPath();
+  ctx.moveTo(22, 4);
+  ctx.lineTo(28, 12);
+  ctx.lineTo(18, 12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawHeart(ctx, x, y, s, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y);
+  ctx.scale(s / 8, s / 8);
+  ctx.fillStyle = '#ff7fa8';
+  ctx.beginPath();
+  ctx.moveTo(0, 6);
+  ctx.bezierCurveTo(-9, -3, -5, -9, 0, -4);
+  ctx.bezierCurveTo(5, -9, 9, -3, 0, 6);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawStall(ctx, world, index) {
+  const plot = world.plots[index];
+  const type = STALL_BY_ID[plot.type];
+  const r = plotRect(index);
+  const x = r.x;
+  const y = r.y;
+  const cx = r.cx;
+
+  // Awning: alternating stripes.
+  const ax0 = x - 10;
+  const ax1 = x + PLOT_W + 10;
+  const stripes = 6;
+  const sw = (ax1 - ax0) / stripes;
+  for (let i = 0; i < stripes; i++) {
+    ctx.fillStyle = i % 2 === 0 ? type.color : '#f5f0e6';
+    ctx.fillRect(ax0 + i * sw, y, sw + 1, 26);
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  for (let i = 0; i < stripes; i++) {
     ctx.beginPath();
-    ctx.arc(puff.x, puff.y, puff.r, 0, Math.PI * 2);
+    ctx.moveTo(ax0 + i * sw, y + 26);
+    ctx.lineTo(ax0 + (i + 0.5) * sw, y + 33);
+    ctx.lineTo(ax0 + (i + 1) * sw, y + 26);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Sign pill.
+  ctx.fillStyle = type.sign;
+  rr(ctx, cx - 100, y + 32, 200, 22, 11);
+  ctx.fill();
+  ctx.fillStyle = '#3a2a1c';
+  ctx.font = 'bold 13px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(type.short, cx, y + 44);
+  if (plot.upgraded) star(ctx, cx + 112, y + 43, 8, '#f5c542');
+
+  // Queue dots (top right of the body).
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < plot.queue.length ? '#ffd76a' : 'rgba(255,255,255,0.22)';
+    ctx.beginPath();
+    ctx.arc(x + PLOT_W - 52 + i * 16, y + 43, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Wooden body.
+  ctx.fillStyle = '#6b4a2f';
+  ctx.fillRect(x + 8, y + 54, PLOT_W - 16, 62);
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  for (let i = 1; i < 9; i++) {
+    ctx.fillRect(x + 8 + i * 31, y + 54, 2, 62);
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.08)';
+  ctx.fillRect(x + 8, y + 54, PLOT_W - 16, 3);
+
+  // Icon + price — icon kept small so its handle never crowds the text.
+  drawDishIcon(ctx, plot.type, x + 34, y + 88, 1.0);
+  ctx.fillStyle = '#f2e3c8';
+  ctx.font = 'bold 15px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'left';
+  const price = type.price + (plot.upgraded ? 2 : 0);
+  ctx.fillText(`$${price} / dish`, x + 68, y + 92);
+
+  // Status line.
+  if (plot.cooking) {
+    ctx.fillStyle = '#9ed48a';
+    ctx.font = 'italic bold 12px "Trebuchet MS", sans-serif';
+    ctx.fillText('COOKING', x + 66, y + 72);
+    const k = clamp(1 - plot.cookT / Math.max(0.01, plot.cookTotal), 0, 1);
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.fillRect(cx - 60, y + 58, 120, 5);
+    ctx.fillStyle = '#ffd76a';
+    ctx.fillRect(cx - 60, y + 58, 120 * k, 5);
+  } else if (plot.seats.some(Boolean)) {
+    ctx.fillStyle = '#9ed48a';
+    ctx.font = 'italic bold 12px "Trebuchet MS", sans-serif';
+    ctx.fillText('SERVING...', x + 66, y + 72);
+  }
+
+  // Steam curls while cooking.
+  if (plot.cooking) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 2; i++) {
+      const sx = cx - 24 + i * 48;
+      const ph = world.animTime * 2 + i * 2.1;
+      ctx.beginPath();
+      ctx.moveTo(sx, y + 52);
+      ctx.bezierCurveTo(sx - 8, y + 38, sx + 8, y + 30, sx + Math.sin(ph) * 4, y + 18);
+      ctx.stroke();
+    }
+  }
+
+  // Counter ledge.
+  ctx.fillStyle = '#8a5f3c';
+  ctx.fillRect(x, y + 112, PLOT_W, 14);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(x, y + 122, PLOT_W, 4);
+
+  // Tiny lantern at the stall's right edge.
+  drawLantern(ctx, x + PLOT_W - 6, y + 43, 0.42);
+}
+
+function drawEmptyPlot(ctx, index) {
+  const r = plotRect(index);
+  ctx.save();
+  ctx.setLineDash([8, 6]);
+  ctx.strokeStyle = 'rgba(180,160,220,0.55)';
+  ctx.lineWidth = 2;
+  rr(ctx, r.x + 4, r.y + 4, PLOT_W - 8, PLOT_H - 8, 10);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // little hammer
+  ctx.strokeStyle = 'rgba(200,190,230,0.6)';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(r.x + 52, r.y + 52);
+  ctx.lineTo(r.x + 78, r.y + 26);
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(200,190,230,0.6)';
+  ctx.fillRect(r.x + 72, r.y + 18, 18, 10);
+  // sign
+  ctx.fillStyle = '#4a3524';
+  rr(ctx, r.cx - 62, r.y + 62, 124, 30, 8);
+  ctx.fill();
+  ctx.fillStyle = '#c9b18a';
+  ctx.font = 'bold 14px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('EMPTY PLOT', r.cx, r.y + 78);
+  ctx.fillStyle = 'rgba(200,190,230,0.6)';
+  ctx.font = '13px "Trebuchet MS", sans-serif';
+  ctx.fillText('Click to build', r.cx, r.y + 112);
+  ctx.restore();
+}
+
+function drawBackground(ctx, world) {
+  // Night sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, VIEW_H);
+  sky.addColorStop(0, '#171233');
+  sky.addColorStop(0.45, '#221a44');
+  sky.addColorStop(1, '#1a1436');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  // Stars.
+  for (const s of STARS) {
+    ctx.fillStyle = `rgba(255,255,255,${s.a})`;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Distant rooftops.
+  ctx.fillStyle = '#1d1738';
+  const roofs = [60, 300, 540, 800, 1020];
+  for (let i = 0; i < roofs.length; i++) {
+    ctx.fillRect(roofs[i], 66 - (i % 2) * 8, 150, 40);
+    ctx.fillStyle = 'rgba(255,214,106,0.5)';
+    for (let w = 0; w < 4; w++) {
+      ctx.fillRect(roofs[i] + 18 + w * 34, 74 - (i % 2) * 8, 8, 10);
+    }
+    ctx.fillStyle = '#1d1738';
+  }
+  // Ground bands.
+  ctx.fillStyle = '#241c40';
+  ctx.fillRect(0, 60, VIEW_W, VIEW_H - 60);
+  // Road between the stall rows.
+  ctx.fillStyle = '#3a2f4d';
+  ctx.fillRect(0, 300, VIEW_W, 100);
+  ctx.fillStyle = 'rgba(255,255,255,0.16)';
+  for (let x = 20; x < VIEW_W; x += 72) {
+    ctx.fillRect(x, 348, 38, 4);
+  }
+  // Bottom walkway.
+  ctx.fillStyle = '#2e2547';
+  ctx.fillRect(0, 610, VIEW_W, 90);
+  // Corner planters.
+  for (const px of [20, 1220]) {
+    ctx.fillStyle = '#4a3524';
+    ctx.fillRect(px, 646, 40, 26);
+    ctx.fillStyle = '#5d9e4a';
+    ctx.beginPath();
+    ctx.arc(px + 12, 644, 9, 0, Math.PI * 2);
+    ctx.arc(px + 28, 644, 9, 0, Math.PI * 2);
     ctx.fill();
   }
 }
 
-function drawTitle(ctx, state, best) {
-  drawSky(ctx, state.time);
-  drawGround(ctx);
-  // A row of market stalls silhouetted behind the title.
-  for (let i = 0; i < 4; i += 1) {
-    const slot = { def: SLOTS[i], building: { type: BUILDING_ORDER[i], level: 1, queue: [], cooking: null, serving: null, seats: 0, revenue: 0, served: 0 } };
-    drawStall(ctx, slot, state);
-  }
-  ctx.fillStyle = 'rgba(10,6,24,0.45)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  // The mascot bowl, big and steaming.
-  drawBowl(ctx, 640, 300, 2.2, state.time);
-  // Lanterns flank the title up in the clear sky, never over a stall sign.
-  drawLantern(ctx, 64, 62, 1.4, state.time, 0);
-  drawLantern(ctx, 1216, 62, 1.4, state.time, 2);
-  // Neon logo, up in the clear sky above the stall row so no stall sign is sliced.
-  ctx.save();
-  ctx.shadowColor = '#ff5e78';
-  ctx.shadowBlur = 26;
-  text(ctx, 'STEAM & NOODLES', 640, 72, 60, '#ff8fb0', 'center', true);
-  ctx.restore();
-  ctx.save();
-  ctx.shadowColor = '#ffb347';
-  ctx.shadowBlur = 12;
-  text(ctx, 'A RAMEN-STALL NIGHT-MARKET TYCOON', 640, 98, 18, '#ffd98a', 'center', true);
-  ctx.restore();
-  const pulse = 0.65 + 0.35 * Math.sin(state.time * 3);
-  ctx.globalAlpha = pulse;
-  text(ctx, '— Press Enter to start —', 640, 470, 26, PALETTE.text, 'center', true);
-  ctx.globalAlpha = 1;
-  // Controls card.
-  ctx.fillStyle = 'rgba(20,14,40,0.85)';
-  roundRect(ctx, 390, 500, 500, 150, 14);
-  ctx.fill();
-  ctx.strokeStyle = PALETTE.panelEdge;
-  ctx.lineWidth = 2;
-  roundRect(ctx, 390, 500, 500, 150, 14);
-  ctx.stroke();
-  text(ctx, 'HOW TO PLAY', 640, 528, 16, PALETTE.gold, 'center', true);
-  text(ctx, 'Click a plot to build a stall · Click a stall to upgrade it', 640, 556, 15, PALETTE.text, 'center');
-  text(ctx, 'Customers queue, eat, pay + tip · Hire staff with H', 640, 580, 15, PALETTE.text, 'center');
-  text(ctx, 'Reach $5,000 net worth to become a Famous Market', 640, 604, 15, PALETTE.text, 'center');
-  text(ctx, 'Tab = speed · P = pause · M = mute', 640, 628, 15, PALETTE.muted, 'center');
-  if (best.day > 0 || best.netWorth > 0) {
-    text(ctx, `BEST DAY: Day ${best.day} · BEST WORTH: ${money(best.netWorth)}`, 640, 684, 16, '#7ddc8a', 'center', true);
-  } else {
-    text(ctx, 'No market yet — your first stall awaits!', 640, 684, 16, '#7ddc8a', 'center', true);
-  }
-}
+function drawTopBar(ctx, world) {
+  ctx.fillStyle = '#1c1533';
+  ctx.fillRect(TOPBAR.x, TOPBAR.y, TOPBAR.w, TOPBAR.h);
+  ctx.fillStyle = '#3a2f5c';
+  ctx.fillRect(0, 59, VIEW_W, 1);
 
-function drawStars(ctx, cx, y, count) {
-  for (let i = 0; i < 3; i += 1) {
-    const x = cx + (i - 1) * 56;
-    ctx.fillStyle = i < count ? PALETTE.gold : 'rgba(255,255,255,0.18)';
-    ctx.beginPath();
-    ctx.arc(x, y, 20, 0, Math.PI * 2);
+  ctx.textBaseline = 'alphabetic';
+  // Logo.
+  ctx.fillStyle = '#ff9ecf';
+  ctx.font = 'bold 24px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('STEAM & NOODLES', 20, 38);
+
+  // Money.
+  ctx.fillStyle = '#f5c542';
+  ctx.beginPath();
+  ctx.arc(318, 30, 12, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#7a5a10';
+  ctx.font = 'bold 14px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('$', 318, 35);
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 28px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(fmtMoney(world.money), 340, 39);
+
+  // Day + progress. On the profit screen show the completed day.
+  const onProfit = world.screen === 'profit' && world.lastReport;
+  const shownDay = onProfit ? world.lastReport.day : world.day;
+  const progress = onProfit ? 1 : clamp(world.dayTime / 90, 0, 1);
+  const leftLabel = onProfit ? 'complete' : `${Math.max(0, Math.ceil(90 - world.dayTime))}s left`;
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 20px "Trebuchet MS", sans-serif';
+  ctx.fillText(`DAY ${shownDay}`, 500, 24);
+  ctx.fillStyle = '#3a2f5c';
+  rr(ctx, 500, 32, 150, 10, 5);
+  ctx.fill();
+  ctx.fillStyle = '#e8b64c';
+  rr(ctx, 500, 32, 150 * progress, 10, 5);
+  ctx.fill();
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '13px "Trebuchet MS", sans-serif';
+  ctx.fillText(leftLabel, 660, 42);
+
+  // Net worth.
+  ctx.fillStyle = '#7ddb8a';
+  ctx.font = 'bold 20px "Trebuchet MS", sans-serif';
+  ctx.fillText(`WORTH ${fmtMoney(world.netWorth())}`, 715, 38);
+
+  // Buttons.
+  const buttons = [
+    { rect: TOPBAR_BUTTONS.staff, label: 'STAFF (H)', active: world.showStaff },
+    { rect: TOPBAR_BUTTONS.speed, label: `${[1, 2, 3][world.speedIndex]}x`, active: world.speedIndex > 0 },
+    { rect: TOPBAR_BUTTONS.pause, label: world.paused ? '▶' : '❚❚', active: world.paused },
+    { rect: TOPBAR_BUTTONS.mute, label: world.muted ? 'MUT' : 'SND', active: world.muted },
+  ];
+  for (const b of buttons) {
+    ctx.fillStyle = b.active ? '#4a3a72' : '#2b2145';
+    rr(ctx, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 8);
     ctx.fill();
-    text(ctx, '★', x, y + 8, 26, i < count ? '#7a4a00' : '#6b5a7a', 'center', true);
+    ctx.strokeStyle = '#6b5a9e';
+    ctx.lineWidth = 1.5;
+    rr(ctx, b.rect.x, b.rect.y, b.rect.w, b.rect.h, 8);
+    ctx.stroke();
+    ctx.fillStyle = '#f5f0e6';
+    ctx.font = 'bold 15px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(b.label, b.rect.x + b.rect.w / 2, b.rect.y + 29);
   }
 }
 
-function drawProfit(ctx, state) {
-  const report = state.lastReport;
-  ctx.fillStyle = 'rgba(10,6,24,0.72)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  const panel = { x: 340, y: 70, w: 600, h: 580 };
-  ctx.fillStyle = PALETTE.panel;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 18);
+function drawHint(ctx) {
+  ctx.fillStyle = 'rgba(160,150,200,0.75)';
+  ctx.font = '14px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('Click a plot to build · Click a stall to upgrade · H staff · Tab speed · P pause · M mute', 640, 700);
+}
+
+function drawCustomers(ctx, world) {
+  const sorted = [...world.customers].sort((a, b) => a.y - b.y);
+  for (const c of sorted) {
+    drawPerson(ctx, c.x, c.y, c.skin, c.shirt, c.hair, c.bob, {
+      eating: c.state === 'eating',
+      angry: c.angry && c.state === 'leaving',
+    });
+    // Patience bar while waiting.
+    if (c.state === 'queue' || c.state === 'ready' || c.state === 'cooking') {
+      const frac = clamp(c.patience / 26, 0, 1);
+      const bx = c.x - 13;
+      const by = c.y - 52;
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.fillRect(bx, by, 26, 5);
+      ctx.fillStyle = frac > 0.5 ? '#7ddb8a' : frac > 0.25 ? '#e8b64c' : '#ff5a4e';
+      ctx.fillRect(bx, by, 26 * frac, 5);
+      if (frac < 0.3) {
+        ctx.fillStyle = '#fff';
+        ctx.font = 'bold 13px "Trebuchet MS", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('!', c.x, by - 6);
+      }
+    }
+    // Order bubble while the dish cooks.
+    if (c.state === 'cooking') {
+      ctx.fillStyle = 'rgba(245,240,230,0.92)';
+      ctx.beginPath();
+      ctx.arc(c.x + 16, c.y - 52, 11, 0, Math.PI * 2);
+      ctx.fill();
+      drawDishIcon(ctx, c.order, c.x + 16, c.y - 52, 0.55);
+    }
+  }
+}
+
+function drawParticles(ctx, world) {
+  for (const p of world.particles) {
+    const k = 1 - p.t / p.life;
+    if (p.kind === 'heart') {
+      drawHeart(ctx, p.x, p.y, p.size, Math.max(0, k));
+    } else {
+      ctx.globalAlpha = Math.max(0, k);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+  for (const coin of world.coins) {
+    ctx.fillStyle = '#f5c542';
+    ctx.beginPath();
+    ctx.arc(coin.x, coin.y, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#a37c22';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = '#7a5a10';
+    ctx.font = 'bold 11px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('$', coin.x, coin.y + 0.5);
+  }
+  ctx.textBaseline = 'alphabetic';
+  for (const f of world.floats) {
+    const k = 1 - f.t / f.life;
+    ctx.globalAlpha = Math.max(0, k);
+    ctx.fillStyle = f.color;
+    ctx.font = 'bold 17px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawStaffFigures(ctx, world) {
+  if (world.staff.chef > 0) drawChef(ctx, 360, 278);
+  if (world.staff.server > 0) drawServer(ctx, 700, 278);
+  if (world.staff.cleaner > 0) drawCleaner(ctx, 1115, 655);
+}
+
+function dim(ctx, alpha) {
+  ctx.fillStyle = `rgba(10,8,25,${alpha})`;
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+}
+
+function drawBuildMenu(ctx, world) {
+  const index = world.buildMenu;
+  if (index < 0) return;
+  dim(ctx, 0.55);
+  const m = BUILD_MENU;
+  ctx.fillStyle = '#2b2145';
+  rr(ctx, m.x, m.y, m.w, m.h, 16);
   ctx.fill();
-  ctx.strokeStyle = PALETTE.panelEdge;
+  ctx.strokeStyle = '#6b5a9e';
   ctx.lineWidth = 2;
-  roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 18);
+  rr(ctx, m.x, m.y, m.w, m.h, 16);
   ctx.stroke();
-  text(ctx, `DAY ${report.day} COMPLETE`, panel.x + panel.w / 2, panel.y + 44, 28, PALETTE.text, 'center', true);
-  drawStars(ctx, panel.x + panel.w / 2, panel.y + 92, report.stars);
-  let y = panel.y + 140;
-  text(ctx, 'REVENUE', panel.x + 40, y, 15, PALETTE.muted, 'left', true);
-  y += 30;
-  for (const key of BUILDING_ORDER) {
-    const amount = report.revenue[key];
-    if (amount <= 0 && state.slots.every((s) => !s.building || s.building.type !== key)) continue;
-    text(ctx, BUILDINGS[key].name, panel.x + 40, y, 17, PALETTE.text, 'left');
-    text(ctx, money(amount), panel.x + panel.w - 40, y, 17, PALETTE.text, 'right');
+
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 28px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('BUILD ON THIS PLOT', 640, 142);
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '15px "Trebuchet MS", sans-serif';
+  ctx.fillText(`Plot ${index + 1} of 8 — pick a stall`, 640, 168);
+
+  STALL_TYPES.forEach((t, i) => {
+    const row = buildRowRect(i);
+    ctx.fillStyle = '#3a2f5c';
+    rr(ctx, row.x, row.y, row.w, row.h, 12);
+    ctx.fill();
+    drawDishIcon(ctx, t.id, row.x + 42, row.y + row.h / 2 + 4, 1.5);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f5f0e6';
+    ctx.font = 'bold 22px "Trebuchet MS", sans-serif';
+    ctx.fillText(t.name, row.x + 84, row.y + 30);
+    ctx.fillStyle = '#b8abd4';
+    ctx.font = '14px "Trebuchet MS", sans-serif';
+    ctx.fillText(t.blurb, row.x + 84, row.y + 53);
+    ctx.fillStyle = '#ffd76a';
+    ctx.font = '14px "Trebuchet MS", sans-serif';
+    ctx.fillText(`$${t.price} / dish · cooks in ${t.cook}s`, row.x + 84, row.y + 74);
+    const btn = buildButtonRect(i);
+    const afford = world.money >= t.cost;
+    ctx.fillStyle = afford ? t.color : '#5a5068';
+    rr(ctx, btn.x, btn.y, btn.w, btn.h, 8);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 16px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`BUILD $${t.cost}`, btn.x + btn.w / 2, btn.y + 29);
+  });
+
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '14px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('Click a stall to build it · Esc to close', 640, 588);
+}
+
+function drawStallMenu(ctx, world) {
+  const index = world.stallMenu;
+  if (index < 0) return;
+  const plot = world.plots[index];
+  if (!plot.type) return;
+  const type = STALL_BY_ID[plot.type];
+  dim(ctx, 0.55);
+  const m = STALL_MENU;
+  ctx.fillStyle = '#2b2145';
+  rr(ctx, m.x, m.y, m.w, m.h, 16);
+  ctx.fill();
+  ctx.strokeStyle = '#6b5a9e';
+  ctx.lineWidth = 2;
+  rr(ctx, m.x, m.y, m.w, m.h, 16);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 26px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(type.name, 640, 258);
+  ctx.fillStyle = '#b8abd4';
+  ctx.font = '15px "Trebuchet MS", sans-serif';
+  ctx.fillText(`${type.blurb} · Plot ${index + 1} of 8`, 640, 286);
+  const price = type.price + (plot.upgraded ? 2 : 0);
+  ctx.fillText(`$${price} / dish · ${plot.served} dishes served`, 640, 310);
+  if (plot.upgraded) {
+    ctx.fillStyle = '#ffd76a';
+    ctx.fillText('★ Upgraded — cooks faster, +$2 per dish', 640, 334);
+  }
+
+  const up = STALL_MENU_BUTTONS.upgrade;
+  ctx.fillStyle = !plot.upgraded && world.money >= 150 ? '#4fb286' : '#5a5068';
+  rr(ctx, up.x, up.y, up.w, up.h, 10);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 17px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(plot.upgraded ? 'UPGRADED ✓' : 'UPGRADE — $150', 640, up.y + 31);
+
+  const dm = STALL_MENU_BUTTONS.demolish;
+  ctx.fillStyle = '#8a5a3c';
+  rr(ctx, dm.x, dm.y, dm.w, dm.h, 10);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 17px "Trebuchet MS", sans-serif';
+  ctx.fillText('DEMOLISH — refund $50', 640, dm.y + 31);
+
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '14px "Trebuchet MS", sans-serif';
+  ctx.fillText('Esc to close', 640, 492);
+}
+
+function drawStaffPanel(ctx, world) {
+  if (!world.showStaff) return;
+  dim(ctx, 0.55);
+  const p = STAFF_PANEL;
+  ctx.fillStyle = '#2b2145';
+  rr(ctx, p.x, p.y, p.w, p.h, 16);
+  ctx.fill();
+  ctx.strokeStyle = '#6b5a9e';
+  ctx.lineWidth = 2;
+  rr(ctx, p.x, p.y, p.w, p.h, 16);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 28px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('HIRE STAFF', 640, 182);
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '15px "Trebuchet MS", sans-serif';
+  ctx.fillText('Wages are charged at the end of each day', 640, 208);
+
+  STAFF_TYPES.forEach((s, i) => {
+    const row = staffRowRect(i);
+    ctx.fillStyle = '#3a2f5c';
+    rr(ctx, row.x, row.y, row.w, row.h, 12);
+    ctx.fill();
+    ctx.fillStyle = s.color;
+    ctx.beginPath();
+    ctx.arc(row.x + 40, row.y + row.h / 2, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2b2145';
+    ctx.font = 'bold 20px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(s.name[0], row.x + 40, row.y + row.h / 2 + 7);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#f5f0e6';
+    ctx.font = 'bold 21px "Trebuchet MS", sans-serif';
+    ctx.fillText(s.name, row.x + 74, row.y + 32);
+    ctx.fillStyle = '#b8abd4';
+    ctx.font = '14px "Trebuchet MS", sans-serif';
+    ctx.fillText(`${s.blurb} · $${s.wage}/day`, row.x + 74, row.y + 55);
+    ctx.fillStyle = '#ffd76a';
+    ctx.font = 'bold 18px "Trebuchet MS", sans-serif';
+    ctx.fillText(`×${world.staff[s.id]}`, row.x + 278, row.y + 48);
+    const fire = staffFireRect(i);
+    ctx.fillStyle = world.staff[s.id] > 0 ? '#8a5a3c' : '#5a5068';
+    rr(ctx, fire.x, fire.y, fire.w, fire.h, 8);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 18px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('−', fire.x + fire.w / 2, fire.y + 28);
+    const hire = staffHireRect(i);
+    ctx.fillStyle = world.staff[s.id] < 3 ? '#4fb286' : '#5a5068';
+    rr(ctx, hire.x, hire.y, hire.w, hire.h, 8);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 15px "Trebuchet MS", sans-serif';
+    ctx.fillText('HIRE', hire.x + hire.w / 2, hire.y + 29);
+  });
+
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 17px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`Total wages / day: $${world.dayWages()}`, 640, 545);
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '14px "Trebuchet MS", sans-serif';
+  ctx.fillText('H or Esc to close', 640, 568);
+}
+
+function drawProfit(ctx, world) {
+  const rep = world.lastReport;
+  if (!rep) return;
+  dim(ctx, 0.6);
+  const p = PROFIT_PANEL;
+  ctx.fillStyle = '#2b2145';
+  rr(ctx, p.x, p.y, p.w, p.h, 16);
+  ctx.fill();
+  ctx.strokeStyle = '#6b5a9e';
+  ctx.lineWidth = 2;
+  rr(ctx, p.x, p.y, p.w, p.h, 16);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 30px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`DAY ${rep.day} COMPLETE`, 640, 112);
+
+  for (let i = 0; i < 3; i++) {
+    star(ctx, 565 + i * 75, 152, 22, i < rep.stars ? '#f5c542' : '#5a5068');
+  }
+
+  let y = 206;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#b8abd4';
+  ctx.font = 'bold 14px "Trebuchet MS", sans-serif';
+  ctx.fillText('REVENUE', 380, y);
+  y += 28;
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = '16px "Trebuchet MS", sans-serif';
+  for (const t of STALL_TYPES) {
+    const v = rep.revenue[t.id];
+    if (v <= 0) continue;
+    ctx.fillText(t.name, 380, y);
+    ctx.textAlign = 'right';
+    ctx.fillText(fmtMoney(v), 900, y);
+    ctx.textAlign = 'left';
     y += 28;
   }
-  text(ctx, 'Tips', panel.x + 40, y, 17, PALETTE.text, 'left');
-  text(ctx, money(report.tips), panel.x + panel.w - 40, y, 17, PALETTE.text, 'right');
-  y += 34;
-  ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+  ctx.fillText('Tips', 380, y);
+  ctx.textAlign = 'right';
+  ctx.fillText(fmtMoney(rep.tips), 900, y);
+  ctx.textAlign = 'left';
+  y += 20;
+
+  ctx.strokeStyle = '#4a3a72';
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(panel.x + 40, y);
-  ctx.lineTo(panel.x + panel.w - 40, y);
+  ctx.moveTo(380, y);
+  ctx.lineTo(900, y);
   ctx.stroke();
-  y += 28;
-  text(ctx, 'EXPENSES', panel.x + 40, y, 15, PALETTE.muted, 'left', true);
   y += 30;
-  text(ctx, 'Staff wages', panel.x + 40, y, 17, PALETTE.text, 'left');
-  text(ctx, `−${money(report.wages)}`, panel.x + panel.w - 40, y, 17, '#ff9a8a', 'right');
+
+  ctx.fillStyle = '#b8abd4';
+  ctx.font = 'bold 14px "Trebuchet MS", sans-serif';
+  ctx.fillText('EXPENSES', 380, y);
   y += 28;
-  text(ctx, 'Ingredients', panel.x + 40, y, 17, PALETTE.text, 'left');
-  text(ctx, `−${money(report.ingredients)}`, panel.x + panel.w - 40, y, 17, '#ff9a8a', 'right');
-  y += 40;
-  ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = '16px "Trebuchet MS", sans-serif';
+  ctx.fillText('Staff wages', 380, y);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ff8a80';
+  ctx.fillText(`−${fmtMoney(rep.wages)}`, 900, y);
+  ctx.textAlign = 'left';
+  y += 28;
+  ctx.fillStyle = '#f5f0e6';
+  ctx.fillText('Ingredients', 380, y);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ff8a80';
+  ctx.fillText(`−${fmtMoney(rep.ingredients)}`, 900, y);
+  ctx.textAlign = 'left';
+  y += 20;
+
+  ctx.strokeStyle = '#4a3a72';
   ctx.beginPath();
-  ctx.moveTo(panel.x + 40, y);
-  ctx.lineTo(panel.x + panel.w - 40, y);
+  ctx.moveTo(380, y);
+  ctx.lineTo(900, y);
   ctx.stroke();
+  y += 32;
+
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 20px "Trebuchet MS", sans-serif';
+  ctx.fillText('NET PROFIT', 380, y);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = rep.net >= 0 ? '#7ddb8a' : '#ff8a80';
+  ctx.fillText(fmtSigned(rep.net), 900, y);
+  ctx.textAlign = 'left';
   y += 34;
-  text(ctx, 'NET PROFIT', panel.x + 40, y, 19, PALETTE.text, 'left', true);
-  text(ctx, (report.net >= 0 ? '+' : '−') + money(Math.abs(report.net)), panel.x + panel.w - 40, y, 22, report.net >= 0 ? '#7ddc8a' : '#ff9a8a', 'right', true);
-  y += 34;
-  text(ctx, `${report.dishes} dishes served · Cash ${money(report.money)} · Worth ${money(report.netWorth)}`, panel.x + panel.w / 2, y, 14, PALETTE.muted, 'center');
-  // Next Day button.
-  const btn = { x: panel.x + 140, y: panel.y + panel.h - 66, w: 320, h: 46 };
-  ctx.fillStyle = '#3f9e7a';
-  roundRect(ctx, btn.x, btn.y, btn.w, btn.h, 12);
+
+  ctx.fillStyle = '#b8abd4';
+  ctx.font = '15px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`${rep.dishes} dishes served · Cash ${fmtMoney(rep.cash)} · Worth ${fmtMoney(rep.worth)}`, 640, y);
+  y += 40;
+
+  const b = NEXT_DAY_BUTTON;
+  ctx.fillStyle = '#4fb286';
+  rr(ctx, b.x, b.y, b.w, b.h, 10);
   ctx.fill();
-  text(ctx, 'NEXT DAY  →', btn.x + btn.w / 2, btn.y + 30, 19, '#fff', 'center', true);
-  text(ctx, 'or press Enter', panel.x + panel.w / 2, panel.y + panel.h - 8, 12, PALETTE.muted, 'center');
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 20px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('NEXT DAY  →', 640, b.y + 33);
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '14px "Trebuchet MS", sans-serif';
+  ctx.fillText('or press Enter', 640, b.y + b.h + 22);
 }
 
-function drawWin(ctx, state) {
-  ctx.fillStyle = 'rgba(10,6,24,0.7)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  for (let i = 0; i < 8; i += 1) {
-    drawLantern(ctx, 120 + i * 150, 120 + (i % 2) * 40, 1.1, state.time, i);
+function drawTitle(ctx, world) {
+  // Demo market: the four stall types across the top row.
+  for (let i = 0; i < 4; i++) {
+    const fake = { type: STALL_TYPES[i].id, upgraded: false, cooking: null, cookT: 0, cookTotal: 1, queue: [], seats: [null, null], served: 0 };
+    const saved = world.plots[i];
+    world.plots[i] = fake;
+    drawStall(ctx, world, i);
+    world.plots[i] = saved;
   }
+
+  // Big bowl of ramen, centre stage.
+  const bx = 640;
+  const by = 252;
   ctx.save();
-  ctx.shadowColor = '#f2c94c';
-  ctx.shadowBlur = 30;
-  text(ctx, '★ FAMOUS MARKET! ★', 640, 280, 56, PALETTE.gold, 'center', true);
+  ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+  ctx.lineWidth = 4;
+  for (let i = 0; i < 3; i++) {
+    const sx = bx - 40 + i * 40;
+    const ph = world.animTime * 1.6 + i * 2.2;
+    ctx.beginPath();
+    ctx.moveTo(sx, by - 42);
+    ctx.bezierCurveTo(sx - 10, by - 62, sx + 10, by - 72, sx + Math.sin(ph) * 5, by - 88);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#f5f0e6';
+  ctx.beginPath();
+  ctx.ellipse(bx, by - 40, 118, 14, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#ffd76a';
+  ctx.lineWidth = 5;
+  for (let i = -2; i <= 2; i++) {
+    ctx.beginPath();
+    ctx.arc(bx + i * 34, by - 40, 12, Math.PI, 0);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#e05a4e';
+  ctx.beginPath();
+  ctx.moveTo(bx - 118, by - 40);
+  ctx.quadraticCurveTo(bx, by + 78, bx + 118, by - 40);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#f5c542';
+  ctx.beginPath();
+  ctx.arc(bx, by + 8, 20, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#c98d5f';
+  ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.moveTo(bx + 30, by - 90);
+  ctx.lineTo(bx + 96, by - 22);
+  ctx.stroke();
   ctx.restore();
-  text(ctx, 'Your night market is the talk of the town.', 640, 330, 22, PALETTE.text, 'center');
-  text(ctx, `Net worth ${money(state.netWorth)} · reached on Day ${state.day}`, 640, 370, 20, '#7ddc8a', 'center', true);
-  drawBowl(ctx, 640, 480, 1.6, state.time);
-  text(ctx, '— Press Enter to keep playing —', 640, 600, 20, PALETTE.text, 'center', true);
+
+  // Lanterns in the clear sky at the top corners.
+  drawLantern(ctx, 64, 62, 1.5);
+  drawLantern(ctx, 1216, 62, 1.5);
+
+  // Title sits in clear sky above the stall row (awnings start y=102).
+  ctx.save();
+  ctx.shadowColor = '#ff5a9e';
+  ctx.shadowBlur = 22;
+  ctx.fillStyle = '#ff9ecf';
+  ctx.font = 'bold 60px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText('STEAM & NOODLES', 640, 72);
+  ctx.restore();
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 18px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('A RAMEN-STALL NIGHT-MARKET TYCOON', 640, 98);
+
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 24px "Trebuchet MS", sans-serif';
+  ctx.fillText('— Press Enter to start —', 640, 465);
+
+  // How to play.
+  ctx.fillStyle = 'rgba(20,14,40,0.85)';
+  rr(ctx, 420, 505, 440, 140, 14);
+  ctx.fill();
+  ctx.strokeStyle = '#6b5a9e';
+  ctx.lineWidth = 1.5;
+  rr(ctx, 420, 505, 440, 140, 14);
+  ctx.stroke();
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 18px "Trebuchet MS", sans-serif';
+  ctx.fillText('HOW TO PLAY', 640, 535);
+  ctx.fillStyle = '#d8d0ea';
+  ctx.font = '15px "Trebuchet MS", sans-serif';
+  ctx.fillText('Click a plot to build a stall · Click a stall to upgrade it', 640, 563);
+  ctx.fillText('Customers queue, eat, pay + tip · Hire staff with H', 640, 587);
+  ctx.fillText('Reach $5,000 net worth to become a Famous Market', 640, 611);
+  ctx.fillStyle = '#9a8fc0';
+  ctx.fillText('Tab = speed · P = pause · M = mute', 640, 633);
+
+  if (world.bestDay > 0) {
+    ctx.fillStyle = '#7ddb8a';
+    ctx.font = 'bold 16px "Trebuchet MS", sans-serif';
+    ctx.fillText(`BEST DAY: Day ${world.bestDay} · BEST WORTH: ${fmtMoney(world.bestWorth)}`, 640, 680);
+  }
 }
 
-function drawLose(ctx, state) {
-  ctx.fillStyle = 'rgba(10,6,24,0.78)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  text(ctx, 'BANKRUPT', 640, 300, 64, '#ff9a8a', 'center', true);
-  text(ctx, 'The lanterns go dark… the market is empty.', 640, 350, 20, PALETTE.text, 'center');
-  text(ctx, `You lasted ${state.day - 1} day${state.day - 1 === 1 ? '' : 's'} · Best worth ${money(state.best.netWorth)}`, 640, 390, 18, PALETTE.muted, 'center');
-  text(ctx, '— Press Enter to try again —', 640, 470, 20, PALETTE.text, 'center', true);
+function drawEndCard(ctx, world) {
+  dim(ctx, 0.6);
+  const win = world.screen === 'win';
+  ctx.fillStyle = '#2b2145';
+  rr(ctx, 390, 230, 500, 240, 16);
+  ctx.fill();
+  ctx.strokeStyle = '#6b5a9e';
+  ctx.lineWidth = 2;
+  rr(ctx, 390, 230, 500, 240, 16);
+  ctx.stroke();
+  ctx.fillStyle = win ? '#ffd76a' : '#ff8a80';
+  ctx.font = 'bold 38px "Trebuchet MS", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(win ? 'FAMOUS MARKET!' : 'BANKRUPT', 640, 300);
+  ctx.fillStyle = '#d8d0ea';
+  ctx.font = '17px "Trebuchet MS", sans-serif';
+  ctx.fillText(
+    win ? `Your net worth passed ${fmtMoney(5000)} — the whole city queues at your stalls!`
+      : 'Out of cash with no stalls left. The market moves on...',
+    640, 340,
+  );
+  ctx.fillStyle = '#f5f0e6';
+  ctx.font = 'bold 19px "Trebuchet MS", sans-serif';
+  ctx.fillText(`Final worth: ${fmtMoney(world.netWorth())} · Day ${world.day}`, 640, 380);
+  ctx.fillStyle = '#9a8fc0';
+  ctx.font = '15px "Trebuchet MS", sans-serif';
+  ctx.fillText('Press Enter to play again', 640, 430);
 }
 
-function drawPaused(ctx) {
-  ctx.fillStyle = 'rgba(10,6,24,0.6)';
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  text(ctx, 'PAUSED', 640, 340, 56, PALETTE.text, 'center', true);
-  text(ctx, '— press P to resume —', 640, 384, 20, PALETTE.muted, 'center');
-}
+export function draw(ctx, world) {
+  ctx.clearRect(0, 0, VIEW_W, VIEW_H);
+  ctx.textBaseline = 'alphabetic';
+  drawBackground(ctx, world);
 
-export function createRenderer(canvas) {
-  const ctx = canvas.getContext('2d');
-  canvas.width = FIELD.width;
-  canvas.height = FIELD.height;
-
-  function drawPlay(state, mouse, muted) {
-    drawSky(ctx, state.time);
-    drawGround(ctx);
-    const hoveredSlot = mouse.inside ? state.slots.findIndex((slot) => {
-      const { x, y } = slot.def;
-      return mouse.x >= x && mouse.x <= x + SLOT_W && mouse.y >= y && mouse.y <= y + SLOT_H;
-    }) : -1;
-    for (let i = 0; i < state.slots.length; i += 1) {
-      const slot = state.slots[i];
-      if (slot.building) drawStall(ctx, slot, state);
-      else drawEmptySlot(ctx, slot, state.time, hoveredSlot === i);
-    }
-    drawStaffFigures(ctx, state);
-    for (const customer of state.customers) drawCustomer(ctx, customer, state);
-    drawSteam(ctx, state);
-    drawCoins(ctx, state);
-    drawFloats(ctx, state);
-    drawTopBar(ctx, state, muted);
-    // Hint line.
-    text(ctx, 'Click a plot to build · Click a stall to upgrade · H staff · Tab speed · P pause · M mute', 640, 706, 13, PALETTE.muted, 'center');
-    drawBuildMenu(ctx, state);
-    drawStallPanel(ctx, state);
-    drawStaffPanel(ctx, state);
-    if (state.ui.paused) drawPaused(ctx);
+  if (world.screen === 'title') {
+    drawTitle(ctx, world);
+    return;
   }
 
-  function draw(state, screen, best, mouse, muted) {
-    ctx.clearRect(0, 0, FIELD.width, FIELD.height);
-    if (screen === SCREEN_TITLE) drawTitle(ctx, state, best);
-    else if (screen === SCREEN_PROFIT) {
-      drawPlay(state, mouse, muted);
-      drawProfit(ctx, state);
-    } else if (screen === SCREEN_WIN) {
-      drawPlay(state, mouse, muted);
-      drawWin(ctx, state);
-    } else if (screen === SCREEN_LOSE) {
-      drawPlay(state, mouse, muted);
-      drawLose(ctx, state);
-    } else {
-      drawPlay(state, mouse, muted);
-    }
+  // Market scene (shared by play / profit / win / lose).
+  for (let i = 0; i < 8; i++) {
+    if (world.plots[i].type) drawStall(ctx, world, i);
+    else drawEmptyPlot(ctx, i);
+  }
+  drawStaffFigures(ctx, world);
+  drawCustomers(ctx, world);
+  drawParticles(ctx, world);
+  drawTopBar(ctx, world);
+  drawHint(ctx);
+
+  if (world.noticeT > 0 && world.notice) {
+    ctx.globalAlpha = clamp(world.noticeT, 0, 1);
+    ctx.fillStyle = '#ffd76a';
+    ctx.font = 'bold 16px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(world.notice, 640, 676);
+    ctx.globalAlpha = 1;
   }
 
-  return { draw };
+  if (world.paused && world.screen === 'play') {
+    dim(ctx, 0.35);
+    ctx.fillStyle = '#f5f0e6';
+    ctx.font = 'bold 30px "Trebuchet MS", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('PAUSED — press P to resume', 640, 360);
+  }
+
+  drawBuildMenu(ctx, world);
+  drawStallMenu(ctx, world);
+  drawStaffPanel(ctx, world);
+  if (world.screen === 'profit') drawProfit(ctx, world);
+  if (world.screen === 'win' || world.screen === 'lose') drawEndCard(ctx, world);
 }

@@ -1,337 +1,262 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
-// steps (several in a slow frame, none in a fast one), and the renderer paints what is
-// there. The game moves between five screens: title, play, profit, win and lose.
-//
-// ?seed=N fixes the customer pattern. ?shot=title|play|customers|profit (with &seed=N)
-// stages that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, BUILDING_ORDER, BUILDINGS, DAY_SECONDS, FIELD, SLOT_H, SLOT_W, STAFF, STEP, UPGRADE } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_ANGRY, EVENT_BUILD, EVENT_DAY_END, EVENT_LOSE, EVENT_PAY, EVENT_SIZZLE, EVENT_SLURP, EVENT_WIN } from './world.js';
-import { ACTION_CLOSE, ACTION_CONFIRM, ACTION_MUTE, ACTION_PAUSE, ACTION_SPEED, ACTION_STAFF, createInput } from './input.js';
-import { createRenderer, SCREEN_LOSE, SCREEN_PLAY, SCREEN_PROFIT, SCREEN_TITLE, SCREEN_WIN, TOPBAR } from './render.js';
+// STEAM & NOODLES — entry point. Wires the canvas, input, sound and the
+// world together and runs the frame loop. Also owns click routing:
+// top-bar buttons, menus, plots — topmost UI first.
+
+import { World } from './world.js';
+import { Rng } from './random.js';
+import { SoundBank } from './audio.js';
+import { Input } from './input.js';
+import { draw } from './render.js';
 import { stageShot } from './shots.js';
-import { isMuted, sfxBuild, sfxClick, sfxCoin, sfxGrumble, sfxJingle, sfxSizzle, sfxSlurp, toggleMute } from './audio.js';
-
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+import {
+  VIEW_W, VIEW_H, SPEEDS, TOPBAR_BUTTONS, PLOT_COLS, PLOT_W, PLOT_ROWS, PLOT_H,
+  BUILD_MENU, STALL_MENU, STALL_MENU_BUTTONS, STAFF_PANEL, PROFIT_PANEL,
+  NEXT_DAY_BUTTON, STALL_TYPES, STAFF_TYPES, buildButtonRect, staffRowRect,
+  staffHireRect, staffFireRect,
+} from './config.js';
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const ctx = canvas.getContext('2d');
 
-/** The live game, exposed for the playtest harness (read-only from outside). */
-window.__game = { state: world.state, world };
+const params = new URLSearchParams(window.location.search);
+const shotName = params.get('shot') || '';
+const seedParam = parseInt(params.get('seed') || '0', 10);
+const seed = seedParam > 0 ? seedParam : (Date.now() % 2147483647) || 1;
 
-function readBest() {
+const world = new World(new Rng(seed));
+const input = new Input(canvas);
+const sfx = new SoundBank();
+
+// Debug / automation handle: the playtest reads live state off window.
+window.__game = world;
+window.game = world;
+window.world = world;
+window.STEAM = { world, get state() { return world.state; } };
+
+if (shotName) {
+  stageShot(world, shotName, seedParam > 0 ? seedParam : 1);
+  // take-shots.mjs waits for this before capturing.
+  window.__shotReady = true;
+} else {
+  // Live play remembers the best day across visits on this machine.
   try {
-    const parsed = JSON.parse(window.localStorage.getItem(BEST_KEY) ?? 'null');
-    if (parsed && typeof parsed.day === 'number') return parsed;
+    const saved = JSON.parse(localStorage.getItem('steam-and-noodles-best') || 'null');
+    if (saved) {
+      world.bestDay = saved.day || 0;
+      world.bestWorth = saved.worth || 0;
+    }
   } catch {
-    // Storage can be off (private windows): the best record then lasts this visit only.
+    // Private mode etc. — best line simply stays hidden.
   }
-  return { day: 0, netWorth: 0 };
 }
 
-function saveBest(value) {
+function saveBest() {
   try {
-    window.localStorage.setItem(BEST_KEY, JSON.stringify(value));
+    localStorage.setItem(
+      'steam-and-noodles-best',
+      JSON.stringify({ day: world.bestDay, worth: world.bestWorth }),
+    );
   } catch {
-    // See readBest.
+    // Ignore.
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    world.state.netWorth = world.netWorth();
-    renderer.draw(world.state, scene.screen, scene.best, { x: 0, y: 0, inside: false }, isMuted());
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+function plotAt(x, y) {
+  for (let i = 0; i < 8; i++) {
+    const col = i % 4;
+    const row = Math.floor(i / 4);
+    const px = PLOT_COLS[col];
+    const py = PLOT_ROWS[row];
+    if (x >= px && x <= px + PLOT_W && y >= py && y <= py + PLOT_H) return i;
   }
-  requestAnimationFrame(paint);
+  return -1;
 }
 
-function runGame() {
-  const input = createInput(canvas, FIELD.width, FIELD.height);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
+function handleClick(x, y) {
+  sfx.ensure();
 
-  function announce(message) {
-    status.textContent = message;
+  if (world.screen === 'title') {
+    world.startGame();
+    sfx.jingle();
+    return;
   }
-
-  function recordBest() {
-    const worth = world.netWorth();
-    if (world.state.day - 1 > best.day || worth > best.netWorth) {
-      best = { day: Math.max(best.day, world.state.day - 1), netWorth: Math.max(best.netWorth, worth) };
-      saveBest(best);
+  if (world.screen === 'win' || world.screen === 'lose') {
+    world.startGame();
+    sfx.click();
+    return;
+  }
+  if (world.screen === 'profit') {
+    if (Input.inside(x, y, NEXT_DAY_BUTTON)) {
+      world.startDay();
+      sfx.click();
     }
+    return;
   }
+  if (world.screen !== 'play') return;
 
-  function startGame() {
-    world.reset();
-    world.state.screen = SCREEN_PLAY;
-    screen = SCREEN_PLAY;
-    announce('Playing. Click a plot to build your first stall.');
-  }
-
-  function nextDay() {
-    world.state.screen = SCREEN_PLAY;
-    screen = SCREEN_PLAY;
-    announce(`Day ${world.state.day}. Build, hire, serve.`);
-  }
-
-  function playEvents(events) {
-    if (events & EVENT_PAY) sfxCoin();
-    if (events & EVENT_SIZZLE) sfxSizzle();
-    if (events & EVENT_SLURP) sfxSlurp();
-    if (events & EVENT_ANGRY) sfxGrumble();
-    if (events & EVENT_DAY_END) {
-      recordBest();
-      sfxJingle();
-      screen = world.state.screen; // profit, or lose
-      announce(`Day ${world.state.day - 1} complete. Net profit ${world.state.lastReport ? world.state.lastReport.net : 0}.`);
-    }
-    if (events & EVENT_WIN) {
-      recordBest();
-      sfxJingle();
-      world.state.screen = SCREEN_WIN;
-      screen = SCREEN_WIN;
-      announce('Famous Market! You reached $5,000 net worth.');
-    }
-    if (events & EVENT_LOSE) {
-      recordBest();
-      sfxGrumble();
-      screen = SCREEN_LOSE;
-      announce('Bankrupt. The market is empty.');
-    }
-    if (events & EVENT_BUILD) sfxBuild();
-  }
-
-  function inside(rect, click) {
-    return click.x >= rect.x && click.x <= rect.x + rect.w && click.y >= rect.y && click.y <= rect.y + rect.h;
-  }
-
-  function slotAt(click) {
-    for (let i = 0; i < world.state.slots.length; i += 1) {
-      const { x, y } = world.state.slots[i].def;
-      if (click.x >= x && click.x <= x + SLOT_W && click.y >= y && click.y <= y + SLOT_H) return i;
-    }
-    return -1;
-  }
-
-  function handleBuildMenuClick(click) {
-    const state = world.state;
-    const panel = { x: 330, y: 110, w: 620, h: 500 };
-    if (!inside(panel, click)) {
-      state.ui.buildMenu = -1;
-      return;
-    }
-    BUILDING_ORDER.forEach((key, i) => {
-      const rowY = panel.y + 84 + i * 100;
-      const button = { x: panel.x + 20 + panel.w - 40 - 150, y: rowY + 20, w: 130, h: 48 };
-      if (inside(button, click) || (click.y >= rowY && click.y <= rowY + 88 && click.x >= panel.x + 20 && click.x <= panel.x + panel.w - 20)) {
-        if (world.buildStall(state.ui.buildMenu, key)) {
-          playEvents(EVENT_BUILD);
-          announce(`${BUILDINGS[key].name} built.`);
-        } else {
-          announce(`Not enough money for a ${BUILDINGS[key].name}.`);
-        }
-        state.ui.buildMenu = -1;
+  // Staff panel is topmost.
+  if (world.showStaff) {
+    for (let i = 0; i < STAFF_TYPES.length; i++) {
+      if (Input.inside(x, y, staffHireRect(i))) {
+        if (world.hireStaff(STAFF_TYPES[i].id)) sfx.build();
+        else sfx.click();
+        return;
       }
-    });
-  }
-
-  function handleStallPanelClick(click) {
-    const state = world.state;
-    const panel = { x: 440, y: 170, w: 400, h: 380 };
-    if (!inside(panel, click)) {
-      state.ui.stallPanel = -1;
-      return;
-    }
-    const upgrade = { x: panel.x + 40, y: panel.y + 264, w: 320, h: 44 };
-    const demolish = { x: panel.x + 40, y: panel.y + 318, w: 320, h: 36 };
-    if (inside(upgrade, click)) {
-      if (world.upgradeStall(state.ui.stallPanel)) {
-        playEvents(EVENT_BUILD);
-        announce('Stall upgraded: faster cooking, higher prices.');
+      if (Input.inside(x, y, staffFireRect(i))) {
+        if (world.fireStaff(STAFF_TYPES[i].id)) sfx.click();
+        return;
       }
-      state.ui.stallPanel = -1;
-    } else if (inside(demolish, click)) {
-      world.demolishStall(state.ui.stallPanel);
-      announce('Stall demolished.');
-      state.ui.stallPanel = -1;
-    }
-  }
-
-  function handleStaffPanelClick(click) {
-    const state = world.state;
-    const panel = { x: 380, y: 140, w: 520, h: 420 };
-    if (!inside(panel, click)) {
-      state.ui.staffPanel = false;
-      return;
-    }
-    const order = ['chef', 'server', 'cleaner'];
-    order.forEach((key, i) => {
-      const rowY = panel.y + 84 + i * 96;
-      const row = { x: panel.x + 20, y: rowY, w: panel.w - 40, h: 84 };
-      const hire = { x: row.x + row.w - 150, y: row.y + 16, w: 66, h: 40 };
-      const fire = { x: row.x + row.w - 76, y: row.y + 16, w: 66, h: 40 };
-      if (inside(hire, click) && world.hire(key)) {
-        sfxClick();
-        announce(`${STAFF[key].name} hired.`);
-      } else if (inside(fire, click) && world.fire(key)) {
-        sfxClick();
-        announce(`${STAFF[key].name} let go.`);
-      }
-    });
-  }
-
-  function handlePlayClick(click) {
-    const state = world.state;
-    if (state.ui.buildMenu >= 0) return handleBuildMenuClick(click);
-    if (state.ui.stallPanel >= 0) return handleStallPanelClick(click);
-    if (state.ui.staffPanel) return handleStaffPanelClick(click);
-    if (inside(TOPBAR.staff, click)) {
-      state.ui.staffPanel = true;
-      sfxClick();
-      return;
-    }
-    if (inside(TOPBAR.speed, click)) {
-      state.ui.speed = state.ui.speed >= 3 ? 1 : state.ui.speed + 1;
-      sfxClick();
-      return;
-    }
-    if (inside(TOPBAR.pause, click)) {
-      state.ui.paused = !state.ui.paused;
-      sfxClick();
-      return;
-    }
-    if (inside(TOPBAR.mute, click)) {
-      toggleMute();
-      sfxClick();
-      return;
-    }
-    const slotIndex = slotAt(click);
-    if (slotIndex >= 0) {
-      const slot = state.slots[slotIndex];
-      if (slot.building) state.ui.stallPanel = slotIndex;
-      else state.ui.buildMenu = slotIndex;
-      sfxClick();
-    }
-  }
-
-  function handleClick(click) {
-    if (screen === SCREEN_TITLE) {
-      startGame();
-      return;
-    }
-    if (screen === SCREEN_PROFIT) {
-      const button = { x: 480, y: 584, w: 320, h: 46 };
-      if (inside(button, click)) nextDay();
-      return;
-    }
-    if (screen === SCREEN_WIN) {
-      world.state.won = false;
-      world.state.screen = SCREEN_PLAY;
-      screen = SCREEN_PLAY;
-      return;
-    }
-    if (screen === SCREEN_LOSE) {
-      startGame();
-      return;
-    }
-    handlePlayClick(click);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    const state = world.state;
-    if (actions & ACTION_MUTE) toggleMute();
-    if (actions & ACTION_CONFIRM) {
-      if (screen === SCREEN_TITLE || screen === SCREEN_LOSE) startGame();
-      else if (screen === SCREEN_PROFIT) nextDay();
-      else if (screen === SCREEN_WIN) {
-        state.won = false;
-        state.screen = SCREEN_PLAY;
-        screen = SCREEN_PLAY;
-      } else if (state.ui.buildMenu >= 0 || state.ui.stallPanel >= 0 || state.ui.staffPanel) {
-        state.ui.buildMenu = -1;
-        state.ui.stallPanel = -1;
-        state.ui.staffPanel = false;
+      // A click anywhere else on the row hires too — the row is the hire
+      // target, the small "−" is the only fire target.
+      if (Input.inside(x, y, staffRowRect(i))) {
+        if (world.hireStaff(STAFF_TYPES[i].id)) sfx.build();
+        else sfx.click();
+        return;
       }
     }
-    if (actions & ACTION_PAUSE) {
-      if (screen === SCREEN_PLAY) {
-        if (state.ui.buildMenu >= 0 || state.ui.stallPanel >= 0 || state.ui.staffPanel) {
-          state.ui.buildMenu = -1;
-          state.ui.stallPanel = -1;
-          state.ui.staffPanel = false;
-        } else {
-          state.ui.paused = !state.ui.paused;
-          announce(state.ui.paused ? 'Paused.' : 'Playing.');
-        }
-      }
-    }
-    if (actions & ACTION_STAFF && screen === SCREEN_PLAY) {
-      state.ui.staffPanel = !state.ui.staffPanel;
-      state.ui.buildMenu = -1;
-      state.ui.stallPanel = -1;
-    }
-    if (actions & ACTION_SPEED && screen === SCREEN_PLAY) {
-      state.ui.speed = state.ui.speed >= 3 ? 1 : state.ui.speed + 1;
-    }
-    const click = input.takeClick();
-    if (click) handleClick(click);
+    if (!Input.inside(x, y, STAFF_PANEL)) world.showStaff = false;
+    return;
   }
 
-  function frame(now) {
-    requestAnimationFrame(frame);
-    const dt = Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    world.state.time += dt;
-    handleActions();
-    if (screen === SCREEN_PLAY && !world.state.ui.paused) {
-      accumulator += dt * world.state.ui.speed;
-      let guard = 0;
-      while (accumulator >= STEP && guard < 600) {
-        const events = world.step(STEP);
-        playEvents(events);
-        accumulator -= STEP;
-        guard += 1;
-        if (screen !== SCREEN_PLAY) {
-          accumulator = 0;
-          break;
-        }
+  // Build menu.
+  if (world.buildMenu >= 0) {
+    for (let i = 0; i < STALL_TYPES.length; i++) {
+      if (Input.inside(x, y, buildButtonRect(i))) {
+        if (world.buildStall(world.buildMenu, STALL_TYPES[i].id)) sfx.build();
+        else sfx.grumble();
+        return;
       }
+    }
+    if (!Input.inside(x, y, BUILD_MENU)) world.buildMenu = -1;
+    return;
+  }
+
+  // Stall menu.
+  if (world.stallMenu >= 0) {
+    if (Input.inside(x, y, STALL_MENU_BUTTONS.upgrade)) {
+      if (world.upgradeStall(world.stallMenu)) sfx.build();
+      else sfx.click();
+      return;
+    }
+    if (Input.inside(x, y, STALL_MENU_BUTTONS.demolish)) {
+      world.demolishStall(world.stallMenu);
+      sfx.click();
+      return;
+    }
+    if (!Input.inside(x, y, STALL_MENU)) world.stallMenu = -1;
+    return;
+  }
+
+  // Top-bar buttons.
+  if (Input.inside(x, y, TOPBAR_BUTTONS.staff)) {
+    world.showStaff = true;
+    sfx.click();
+    return;
+  }
+  if (Input.inside(x, y, TOPBAR_BUTTONS.speed)) {
+    world.speedIndex = (world.speedIndex + 1) % SPEEDS.length;
+    sfx.click();
+    return;
+  }
+  if (Input.inside(x, y, TOPBAR_BUTTONS.pause)) {
+    world.paused = !world.paused;
+    sfx.click();
+    return;
+  }
+  if (Input.inside(x, y, TOPBAR_BUTTONS.mute)) {
+    world.muted = !world.muted;
+    sfx.setMuted(world.muted);
+    sfx.click();
+    return;
+  }
+
+  // Plots.
+  const index = plotAt(x, y);
+  if (index >= 0) {
+    if (world.plots[index].type) {
+      world.stallMenu = index;
     } else {
-      accumulator = 0;
+      world.buildMenu = index;
     }
-    world.state.netWorth = world.netWorth();
-    renderer.draw(world.state, screen, best, input.mouse(), isMuted());
+    sfx.click();
+  }
+}
+
+function handleKeys(keys) {
+  for (const code of keys) {
+    if (code === 'Enter') {
+      sfx.ensure();
+      if (world.screen === 'title') {
+        world.startGame();
+        sfx.jingle();
+      } else if (world.screen === 'profit') {
+        world.startDay();
+        sfx.click();
+      } else if (world.screen === 'win' || world.screen === 'lose') {
+        world.startGame();
+        sfx.click();
+      }
+    } else if (code === 'Tab') {
+      if (world.screen === 'play') {
+        world.speedIndex = (world.speedIndex + 1) % SPEEDS.length;
+        sfx.click();
+      }
+    } else if (code === 'KeyP') {
+      if (world.screen === 'play') {
+        world.paused = !world.paused;
+        sfx.click();
+      }
+    } else if (code === 'KeyM') {
+      world.muted = !world.muted;
+      sfx.setMuted(world.muted);
+      sfx.click();
+    } else if (code === 'KeyH') {
+      if (world.screen === 'play') {
+        world.showStaff = !world.showStaff;
+        sfx.click();
+      }
+    } else if (code === 'Escape') {
+      world.buildMenu = -1;
+      world.stallMenu = -1;
+      world.showStaff = false;
+    } else if (code.startsWith('Digit')) {
+      const n = parseInt(code.slice(5), 10);
+      if (world.buildMenu >= 0 && n >= 1 && n <= STALL_TYPES.length) {
+        if (world.buildStall(world.buildMenu, STALL_TYPES[n - 1].id)) sfx.build();
+        else sfx.grumble();
+      } else if (world.showStaff && n >= 1 && n <= STAFF_TYPES.length) {
+        if (world.hireStaff(STAFF_TYPES[n - 1].id)) sfx.build();
+        else sfx.click();
+      }
+    }
+  }
+}
+
+let last = performance.now();
+let savedBestDay = 0;
+
+function frame(now) {
+  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+  last = now;
+
+  for (const c of input.takeClicks()) handleClick(c.x, c.y);
+  handleKeys(input.takeKeys());
+
+  if (!world.frozen) {
+    if (!world.paused && world.screen === 'play') {
+      world.update(dt * SPEEDS[world.speedIndex]);
+    } else if (world.screen !== 'play') {
+      world.animTime += dt;
+    }
   }
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      world.state.ui.paused = true;
-      announce('Paused.');
-    }
-  });
+  if (world.bestDay !== savedBestDay) {
+    savedBestDay = world.bestDay;
+    saveBest();
+  }
 
-  announce('Steam and Noodles. Press Enter to start.');
+  draw(ctx, world);
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+requestAnimationFrame(frame);
